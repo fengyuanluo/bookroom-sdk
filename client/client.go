@@ -9,8 +9,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime"
+	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -18,11 +21,30 @@ import (
 	"github.com/fengyuanluo/bookroom-sdk/protocol"
 )
 
+const (
+	defaultRequestTimeout = 30 * time.Second
+	maxJSONResponseBytes  = 32 << 20 // 32 MiB
+)
+
 // ErrStreamInterrupted is returned when an NDJSON search stream reaches EOF without a `done` or `error` frame.
 var ErrStreamInterrupted = fmt.Errorf("client: search stream interrupted before completion: %w", io.ErrUnexpectedEOF)
 
 // Option configures a Client.
 type Option func(*Client)
+
+type exploreKindsConfig struct {
+	refresh *bool
+}
+
+// ExploreKindsOption configures GetExploreKinds requests.
+type ExploreKindsOption func(*exploreKindsConfig)
+
+// WithRefresh controls the `?refresh=` query parameter on GetExploreKinds.
+func WithRefresh(refresh bool) ExploreKindsOption {
+	return func(cfg *exploreKindsConfig) {
+		cfg.refresh = &refresh
+	}
+}
 
 // WithHTTPClient overrides the underlying *http.Client used for requests.
 func WithHTTPClient(hc *http.Client) Option {
@@ -85,23 +107,51 @@ func New(baseURL string, opts ...Option) (*Client, error) {
 		return nil, fmt.Errorf("client: invalid baseURL %q", baseURL)
 	}
 
+	transport := defaultTransport()
 	c := &Client{
-		baseURL: trimmed,
-		httpClient: &http.Client{
-			Timeout: 30 * time.Second,
-		},
-		userAgent: "bookroom-sdk/0.1",
+		baseURL:   trimmed,
+		userAgent: "bookroom-sdk/0.2",
+	}
+	c.httpClient = &http.Client{
+		Transport:     transport,
+		CheckRedirect: c.checkRedirect,
 	}
 	for _, opt := range opts {
 		if opt != nil {
 			opt(c)
 		}
 	}
+	if c.httpClient.CheckRedirect == nil {
+		c.httpClient.CheckRedirect = c.checkRedirect
+	}
 	return c, nil
+}
+
+func defaultTransport() *http.Transport {
+	dialer := (&net.Dialer{
+		Timeout:   10 * time.Second,
+		KeepAlive: 30 * time.Second,
+	}).DialContext
+	if base, ok := http.DefaultTransport.(*http.Transport); ok {
+		tr := base.Clone()
+		tr.DialContext = dialer
+		tr.TLSHandshakeTimeout = 10 * time.Second
+		tr.ResponseHeaderTimeout = defaultRequestTimeout
+		return tr
+	}
+	return &http.Transport{
+		Proxy:                 http.ProxyFromEnvironment,
+		DialContext:           dialer,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ResponseHeaderTimeout: defaultRequestTimeout,
+	}
 }
 
 // Health checks GET /healthz.
 func (c *Client) Health(ctx context.Context) error {
+	ctx, cancel := withDefaultTimeout(ctx)
+	defer cancel()
+
 	resp, err := c.do(ctx, http.MethodGet, "/healthz", nil, nil, "application/json")
 	if err != nil {
 		return err
@@ -143,11 +193,12 @@ func (c *Client) SearchStream(ctx context.Context, q protocol.SearchBooksQuery, 
 		return protocol.BookPage{}, decodeProblem(resp)
 	}
 
-	ct := strings.ToLower(resp.Header.Get("Content-Type"))
-	if !strings.Contains(ct, ndjson.MediaType) && !strings.Contains(ct, "application/ndjson") {
+	ct := resp.Header.Get("Content-Type")
+	ctLower := strings.ToLower(ct)
+	if !strings.Contains(ctLower, ndjson.MediaType) && !strings.Contains(ctLower, "application/ndjson") {
 		var page protocol.BookPage
-		if err := json.NewDecoder(resp.Body).Decode(&page); err != nil {
-			return protocol.BookPage{}, fmt.Errorf("client: decode BookPage: %w", err)
+		if err := decodeJSONResponse(resp, "BookPage", &page); err != nil {
+			return protocol.BookPage{}, err
 		}
 		if onFrame != nil {
 			one := 1
@@ -242,12 +293,14 @@ func (c *Client) SearchStream(ctx context.Context, q protocol.SearchBooksQuery, 
 		if errMsg == "" {
 			errMsg = "search stream error"
 		}
+		status, retryable := protocol.ProblemStatusForCode(errCode)
 		return page, protocol.Problem{
-			Type:   "urn:bookroom:problem:" + errCode,
-			Title:  http.StatusText(http.StatusBadGateway),
-			Status: http.StatusBadGateway,
-			Code:   errCode,
-			Detail: errMsg,
+			Type:      "urn:bookroom:problem:" + errCode,
+			Title:     http.StatusText(status),
+			Status:    status,
+			Code:      errCode,
+			Detail:    errMsg,
+			Retryable: retryable,
 		}
 	}
 	if !sawDone {
@@ -264,20 +317,33 @@ func (c *Client) GetExploreCatalog(ctx context.Context) (protocol.ExploreCatalog
 }
 
 // GetExploreKinds fetches GET /api/v1/explore/sources/{sourceId}/kinds.
-func (c *Client) GetExploreKinds(ctx context.Context, sourceID string) (protocol.ExploreKindsResponse, error) {
-	if strings.TrimSpace(sourceID) == "" {
-		return protocol.ExploreKindsResponse{}, errors.New("client: sourceID is required")
+func (c *Client) GetExploreKinds(ctx context.Context, sourceID string, opts ...ExploreKindsOption) (protocol.ExploreKindsResponse, error) {
+	if err := validateIDSegment("sourceID", sourceID); err != nil {
+		return protocol.ExploreKindsResponse{}, err
+	}
+	var cfg exploreKindsConfig
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+	var query url.Values
+	if cfg.refresh != nil {
+		query = url.Values{"refresh": {strconv.FormatBool(*cfg.refresh)}}
 	}
 	var out protocol.ExploreKindsResponse
-	err := c.getJSON(ctx, "/api/v1/explore/sources/"+url.PathEscape(sourceID)+"/kinds", nil, &out)
+	err := c.getJSON(ctx, "/api/v1/explore/sources/"+url.PathEscape(sourceID)+"/kinds", query, &out)
 	return out, err
 }
 
 // RunExploreAction sends POST /api/v1/explore/sources/{sourceId}/action.
 func (c *Client) RunExploreAction(ctx context.Context, sourceID string, req protocol.ExploreActionRequest) (protocol.ExploreActionResponse, error) {
-	if strings.TrimSpace(sourceID) == "" {
-		return protocol.ExploreActionResponse{}, errors.New("client: sourceID is required")
+	if err := validateIDSegment("sourceID", sourceID); err != nil {
+		return protocol.ExploreActionResponse{}, err
 	}
+	ctx, cancel := withDefaultTimeout(ctx)
+	defer cancel()
+
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)
 	enc.SetEscapeHTML(false)
@@ -295,8 +361,8 @@ func (c *Client) RunExploreAction(ctx context.Context, sourceID string, req prot
 		return protocol.ExploreActionResponse{}, decodeProblem(resp)
 	}
 	var out protocol.ExploreActionResponse
-	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
-		return protocol.ExploreActionResponse{}, fmt.Errorf("client: decode ExploreActionResponse: %w", err)
+	if err := decodeJSONResponse(resp, "ExploreActionResponse", &out); err != nil {
+		return protocol.ExploreActionResponse{}, err
 	}
 	return out, nil
 }
@@ -310,8 +376,8 @@ func (c *Client) ExploreBooks(ctx context.Context, q protocol.ExploreBooksQuery)
 
 // GetBookDetail fetches GET /api/v1/books/{id}.
 func (c *Client) GetBookDetail(ctx context.Context, id string) (protocol.Book, error) {
-	if strings.TrimSpace(id) == "" {
-		return protocol.Book{}, errors.New("client: book id is required")
+	if err := validateIDSegment("book id", id); err != nil {
+		return protocol.Book{}, err
 	}
 	var out protocol.Book
 	err := c.getJSON(ctx, "/api/v1/books/"+url.PathEscape(id), nil, &out)
@@ -320,8 +386,8 @@ func (c *Client) GetBookDetail(ctx context.Context, id string) (protocol.Book, e
 
 // ListBookSources fetches GET /api/v1/books/{id}/sources.
 func (c *Client) ListBookSources(ctx context.Context, id string) (protocol.BookSourcesResponse, error) {
-	if strings.TrimSpace(id) == "" {
-		return protocol.BookSourcesResponse{}, errors.New("client: book id is required")
+	if err := validateIDSegment("book id", id); err != nil {
+		return protocol.BookSourcesResponse{}, err
 	}
 	var out protocol.BookSourcesResponse
 	err := c.getJSON(ctx, "/api/v1/books/"+url.PathEscape(id)+"/sources", nil, &out)
@@ -329,6 +395,9 @@ func (c *Client) ListBookSources(ctx context.Context, id string) (protocol.BookS
 }
 
 func (c *Client) getJSON(ctx context.Context, path string, query url.Values, dst any) error {
+	ctx, cancel := withDefaultTimeout(ctx)
+	defer cancel()
+
 	resp, err := c.do(ctx, http.MethodGet, path, query, nil, "application/json")
 	if err != nil {
 		return err
@@ -338,10 +407,125 @@ func (c *Client) getJSON(ctx context.Context, path string, query url.Values, dst
 	if resp.StatusCode >= 400 {
 		return decodeProblem(resp)
 	}
-	if err := json.NewDecoder(resp.Body).Decode(dst); err != nil {
-		return fmt.Errorf("client: decode %s response: %w", path, err)
+	return decodeJSONResponse(resp, path, dst)
+}
+
+func withDefaultTimeout(ctx context.Context) (context.Context, context.CancelFunc) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if _, hasDeadline := ctx.Deadline(); hasDeadline {
+		return ctx, func() {}
+	}
+	return context.WithTimeout(ctx, defaultRequestTimeout)
+}
+
+func validateIDSegment(field, id string) error {
+	if id == "" || strings.TrimSpace(id) != id {
+		return fmt.Errorf("client: %s is required", field)
+	}
+	if id == "." || id == ".." || strings.ContainsAny(id, "/\\") {
+		return fmt.Errorf("client: invalid %s %q", field, id)
+	}
+	for i := 0; i < len(id); i++ {
+		if id[i] < 0x20 || id[i] == 0x7f {
+			return fmt.Errorf("client: invalid %s control character", field)
+		}
 	}
 	return nil
+}
+
+func isJSONContentType(raw string) bool {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return false
+	}
+	mt, _, err := mime.ParseMediaType(trimmed)
+	if err != nil {
+		return false
+	}
+	mt = strings.ToLower(strings.TrimSpace(mt))
+	return mt == "application/json" || strings.HasSuffix(mt, "+json")
+}
+
+func decodeJSONResponse(resp *http.Response, label string, dst any) error {
+	if !isJSONContentType(resp.Header.Get("Content-Type")) {
+		return fmt.Errorf("client: unexpected Content-Type %q for %s", resp.Header.Get("Content-Type"), label)
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxJSONResponseBytes+1))
+	if err != nil {
+		return fmt.Errorf("client: read %s response: %w", label, err)
+	}
+	if int64(len(data)) > maxJSONResponseBytes {
+		return fmt.Errorf("client: %s response exceeds %d bytes", label, maxJSONResponseBytes)
+	}
+	if err := json.Unmarshal(data, dst); err != nil {
+		return fmt.Errorf("client: decode %s response: %w", label, err)
+	}
+	return nil
+}
+
+func (c *Client) checkRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= 10 {
+		return errors.New("stopped after 10 redirects")
+	}
+	if len(via) == 0 {
+		return nil
+	}
+	prev := via[len(via)-1]
+	if strings.EqualFold(prev.URL.Scheme, "https") && strings.EqualFold(req.URL.Scheme, "http") {
+		if c.hasSensitiveOrCustomHeaders(prev, req) {
+			return errors.New("client: refusing https to http redirect with credentials or custom headers")
+		}
+	}
+	if !sameOrigin(via[0].URL, req.URL) || !sameOrigin(prev.URL, req.URL) {
+		if req.Method == http.MethodPost && (req.Body != nil || req.GetBody != nil) {
+			return errors.New("client: refusing cross-origin POST redirect")
+		}
+		req.Header.Del("Authorization")
+		req.Header.Del("Proxy-Authorization")
+		req.Header.Del("Cookie")
+		for k := range c.headers {
+			req.Header.Del(k)
+		}
+	}
+	return nil
+}
+
+func (c *Client) hasSensitiveOrCustomHeaders(prev, req *http.Request) bool {
+	for _, h := range []string{"Authorization", "Proxy-Authorization", "Cookie"} {
+		if prev.Header.Get(h) != "" || req.Header.Get(h) != "" {
+			return true
+		}
+	}
+	for k := range c.headers {
+		if prev.Header.Get(k) != "" || req.Header.Get(k) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func sameOrigin(a, b *url.URL) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	return strings.EqualFold(a.Scheme, b.Scheme) &&
+		strings.EqualFold(a.Hostname(), b.Hostname()) &&
+		effectivePort(a) == effectivePort(b)
+}
+
+func effectivePort(u *url.URL) string {
+	if p := u.Port(); p != "" {
+		return p
+	}
+	if strings.EqualFold(u.Scheme, "https") {
+		return "443"
+	}
+	if strings.EqualFold(u.Scheme, "http") {
+		return "80"
+	}
+	return ""
 }
 
 func (c *Client) do(ctx context.Context, method, path string, query url.Values, body io.Reader, accept string) (*http.Response, error) {

@@ -13,6 +13,7 @@ import (
 	"mime"
 	"net/http"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -22,12 +23,14 @@ import (
 
 // Sentinel errors providers can wrap or return for deterministic HTTP Problem mapping.
 var (
-	ErrNotFound       = errors.New("not found")
-	ErrBadRequest     = errors.New("bad request")
-	ErrUnauthorized   = errors.New("unauthorized")
-	ErrForbidden      = errors.New("forbidden")
-	ErrRateLimited    = errors.New("rate limited")
-	ErrNotImplemented = errors.New("not implemented")
+	ErrNotFound         = errors.New("not found")
+	ErrBadRequest       = errors.New("bad request")
+	ErrUnauthorized     = errors.New("unauthorized")
+	ErrForbidden        = errors.New("forbidden")
+	ErrRateLimited      = errors.New("rate limited")
+	ErrTooLarge         = errors.New("payload too large")
+	ErrUnsupportedMedia = errors.New("unsupported media type")
+	ErrNotImplemented   = errors.New("not implemented")
 )
 
 // SourceLister serves GET /api/v1/sources.
@@ -50,6 +53,12 @@ type ExploreProvider interface {
 	GetExploreCatalog(ctx context.Context) (protocol.ExploreCatalogResponse, error)
 	GetExploreKinds(ctx context.Context, sourceID string) (protocol.ExploreKindsResponse, error)
 	ExploreBooks(ctx context.Context, q protocol.ExploreBooksQuery) (protocol.BookPage, error)
+}
+
+// ExploreKindsRefresher is an optional extension of ExploreProvider that honors `?refresh=true`
+// on GET /api/v1/explore/sources/{sourceId}/kinds while preserving v0.1.0 compatibility.
+type ExploreKindsRefresher interface {
+	GetExploreKindsWithRefresh(ctx context.Context, sourceID string, refresh bool) (protocol.ExploreKindsResponse, error)
 }
 
 // ExploreActionHandler serves POST /api/v1/explore/sources/{sourceId}/action.
@@ -121,11 +130,13 @@ func WithAuth(fn func(*http.Request) error) Option {
 }
 
 // WithBearerToken requires `Authorization: Bearer <token>` on /api/* routes.
+// A blank token fails closed and rejects all /api/* requests with 401 Unauthorized;
+// omit WithBearerToken for unauthenticated endpoints.
 func WithBearerToken(token string) Option {
 	expected := strings.TrimSpace(token)
 	return WithAuth(func(r *http.Request) error {
 		if expected == "" {
-			return nil
+			return ErrUnauthorized
 		}
 		auth := strings.TrimSpace(r.Header.Get("Authorization"))
 		const prefix = "Bearer "
@@ -167,7 +178,7 @@ type server struct {
 // NewHandler builds a standard library http.Handler mounting BookRoom's search,
 // library, streaming NDJSON, and explore endpoints from the interfaces implemented by impl.
 func NewHandler(impl any, opts ...Option) http.Handler {
-	cfg := config{version: "0.1.0"}
+	cfg := config{version: "0.2.0"}
 	for _, opt := range opts {
 		if opt != nil {
 			opt(&cfg)
@@ -199,7 +210,7 @@ func (s *server) wrap(next http.Handler) http.Handler {
 			h.Set("Access-Control-Allow-Origin", s.cfg.corsOrigin)
 			h.Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
 			h.Set("Access-Control-Allow-Headers", "Authorization, Content-Type, Accept, Range")
-			h.Set("Access-Control-Expose-Headers", "Content-Length, Content-Range, Content-Disposition, ETag")
+			h.Set("Access-Control-Expose-Headers", "Content-Length, Content-Range, Content-Disposition, ETag, Retry-After")
 			if r.Method == http.MethodOptions {
 				w.WriteHeader(http.StatusNoContent)
 				return
@@ -215,6 +226,7 @@ func (s *server) wrap(next http.Handler) http.Handler {
 					p.Code = protocol.ProblemCodeUnauthorized
 					p.Title = http.StatusText(http.StatusUnauthorized)
 					p.Type = "urn:bookroom:problem:" + protocol.ProblemCodeUnauthorized
+					p.Detail = "unauthorized"
 				}
 				protocol.WriteProblem(w, p)
 				return
@@ -367,9 +379,9 @@ func (s *server) handleGetBookCover(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, fmt.Errorf("%w: cover not found", ErrNotFound))
 		return
 	}
-	if asset.ETag != "" {
-		w.Header().Set("ETag", asset.ETag)
-		if inm := r.Header.Get("If-None-Match"); inm != "" && inm == asset.ETag {
+	if etag := normalizeETag(asset.ETag); etag != "" {
+		w.Header().Set("ETag", etag)
+		if etagMatchesIfNoneMatch(r.Header.Get("If-None-Match"), etag) {
 			w.WriteHeader(http.StatusNotModified)
 			return
 		}
@@ -481,6 +493,16 @@ func (s *server) handleGetExploreCatalog(w http.ResponseWriter, r *http.Request)
 	if cat.Sources == nil {
 		cat.Sources = []protocol.ExploreSource{}
 	}
+	if len(cat.Filters) > 0 {
+		filters := make([]protocol.ExploreFilterGroup, len(cat.Filters))
+		for i, fg := range cat.Filters {
+			if fg.Options == nil {
+				fg.Options = []protocol.ExploreFilterOption{}
+			}
+			filters[i] = fg
+		}
+		cat.Filters = filters
+	}
 	writeJSON(w, http.StatusOK, cat)
 }
 
@@ -490,12 +512,42 @@ func (s *server) handleGetExploreKinds(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, fmt.Errorf("%w: invalid sourceId", ErrBadRequest))
 		return
 	}
-	ep, implemented := s.impl.(ExploreProvider)
-	if !implemented {
+	ep, hasEP := s.impl.(ExploreProvider)
+	refresher, hasRefresher := s.impl.(ExploreKindsRefresher)
+	if !hasEP && !hasRefresher {
 		s.writeNotImplemented(w, r, "explore kinds not implemented")
 		return
 	}
-	resp, err := ep.GetExploreKinds(r.Context(), sourceID)
+
+	refresh := false
+	if rawRefresh := strings.TrimSpace(r.URL.Query().Get("refresh")); rawRefresh != "" {
+		parsed, err := strconv.ParseBool(rawRefresh)
+		if err != nil {
+			s.writeError(w, r, protocol.Problem{
+				Type:   "urn:bookroom:problem:" + protocol.ProblemCodeValidationFailed,
+				Title:  http.StatusText(http.StatusBadRequest),
+				Status: http.StatusBadRequest,
+				Code:   protocol.ProblemCodeValidationFailed,
+				Detail: "invalid refresh parameter",
+				FieldErrors: []protocol.FieldError{{
+					Field:   "refresh",
+					Message: "must be a boolean",
+				}},
+			})
+			return
+		}
+		refresh = parsed
+	}
+
+	var (
+		resp protocol.ExploreKindsResponse
+		err  error
+	)
+	if hasRefresher {
+		resp, err = refresher.GetExploreKindsWithRefresh(r.Context(), sourceID, refresh)
+	} else {
+		resp, err = ep.GetExploreKinds(r.Context(), sourceID)
+	}
 	if err != nil {
 		s.writeError(w, r, err)
 		return
@@ -509,6 +561,13 @@ func (s *server) handleGetExploreKinds(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, resp)
 }
 
+const (
+	maxExploreActionBodyBytes  = 1 << 20 // 1 MiB
+	maxExploreActionValuesLen  = 128
+	maxExploreActionKeyBytes   = 256
+	maxExploreActionValueBytes = 16 * 1024
+)
+
 func (s *server) handleRunExploreAction(w http.ResponseWriter, r *http.Request) {
 	sourceID, ok := validPathParam(r.PathValue("sourceId"))
 	if !ok {
@@ -521,11 +580,41 @@ func (s *server) handleRunExploreAction(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
+	var body []byte
+	if r.Body != nil {
+		var err error
+		body, err = io.ReadAll(http.MaxBytesReader(w, r.Body, maxExploreActionBodyBytes))
+		if err != nil {
+			var maxErr *http.MaxBytesError
+			if errors.As(err, &maxErr) {
+				s.writeError(w, r, fmt.Errorf("%w: request body exceeds %d bytes", ErrTooLarge, maxExploreActionBodyBytes))
+				return
+			}
+			s.writeError(w, r, fmt.Errorf("%w: invalid request body", ErrBadRequest))
+			return
+		}
+	}
+
 	var req protocol.ExploreActionRequest
-	dec := json.NewDecoder(io.LimitReader(r.Body, 1<<20))
-	if err := dec.Decode(&req); err != nil {
-		s.writeError(w, r, fmt.Errorf("%w: invalid JSON body: %v", ErrBadRequest, err))
-		return
+	if len(bytes.TrimSpace(body)) > 0 {
+		if !isJSONMediaType(r.Header.Get("Content-Type")) {
+			s.writeError(w, r, fmt.Errorf("%w: Content-Type must be application/json", ErrUnsupportedMedia))
+			return
+		}
+		dec := json.NewDecoder(bytes.NewReader(body))
+		if err := dec.Decode(&req); err != nil {
+			s.writeError(w, r, fmt.Errorf("%w: invalid JSON body", ErrBadRequest))
+			return
+		}
+		var extra any
+		if err := dec.Decode(&extra); err != io.EOF {
+			s.writeError(w, r, fmt.Errorf("%w: invalid JSON body", ErrBadRequest))
+			return
+		}
+		if err := validateExploreActionRequest(req); err != nil {
+			s.writeError(w, r, err)
+			return
+		}
 	}
 
 	resp, err := ah.RunExploreAction(r.Context(), sourceID, req)
@@ -601,7 +690,10 @@ func (s *server) toProblem(r *http.Request, err error) protocol.Problem {
 	if r != nil && r.URL != nil {
 		inst = r.URL.Path
 	}
+	var maxErr *http.MaxBytesError
 	switch {
+	case errors.As(err, &maxErr):
+		return newProblem(http.StatusRequestEntityTooLarge, protocol.ProblemCodeTooLarge, "request body too large", inst, false)
 	case errors.Is(err, ErrBadRequest):
 		return newProblem(http.StatusBadRequest, protocol.ProblemCodeBadRequest, err.Error(), inst, false)
 	case errors.Is(err, ErrUnauthorized):
@@ -610,6 +702,10 @@ func (s *server) toProblem(r *http.Request, err error) protocol.Problem {
 		return newProblem(http.StatusForbidden, protocol.ProblemCodeForbidden, err.Error(), inst, false)
 	case errors.Is(err, ErrNotFound):
 		return newProblem(http.StatusNotFound, protocol.ProblemCodeNotFound, err.Error(), inst, false)
+	case errors.Is(err, ErrTooLarge):
+		return newProblem(http.StatusRequestEntityTooLarge, protocol.ProblemCodeTooLarge, err.Error(), inst, false)
+	case errors.Is(err, ErrUnsupportedMedia):
+		return newProblem(http.StatusUnsupportedMediaType, protocol.ProblemCodeUnsupportedMedia, err.Error(), inst, false)
 	case errors.Is(err, ErrRateLimited):
 		return newProblem(http.StatusTooManyRequests, protocol.ProblemCodeRateLimited, err.Error(), inst, true)
 	case errors.Is(err, ErrNotImplemented):
@@ -619,7 +715,7 @@ func (s *server) toProblem(r *http.Request, err error) protocol.Problem {
 	case errors.Is(err, context.Canceled):
 		return newProblem(499, protocol.ProblemCodeTimeout, "request cancelled", inst, false)
 	default:
-		return newProblem(http.StatusInternalServerError, protocol.ProblemCodeInternalError, err.Error(), inst, false)
+		return newProblem(http.StatusInternalServerError, protocol.ProblemCodeInternalError, "internal server error", inst, false)
 	}
 }
 
@@ -640,11 +736,144 @@ func newProblem(status int, code, detail, instance string, retryable bool) proto
 }
 
 func validPathParam(raw string) (string, bool) {
-	v := strings.TrimSpace(raw)
-	if v == "" || v == "." || v == ".." || strings.ContainsAny(v, "/\\") {
+	if raw == "" || strings.TrimSpace(raw) != raw {
 		return "", false
 	}
-	return v, true
+	if raw == "." || raw == ".." || strings.ContainsAny(raw, "/\\") {
+		return "", false
+	}
+	for i := 0; i < len(raw); i++ {
+		if raw[i] < 0x20 || raw[i] == 0x7f {
+			return "", false
+		}
+	}
+	return raw, true
+}
+
+func isJSONMediaType(rawCT string) bool {
+	trimmed := strings.TrimSpace(rawCT)
+	if trimmed == "" {
+		return false
+	}
+	mt, _, err := mime.ParseMediaType(trimmed)
+	if err != nil {
+		return false
+	}
+	mt = strings.ToLower(strings.TrimSpace(mt))
+	return mt == "application/json" || strings.HasSuffix(mt, "+json")
+}
+
+func validateExploreActionRequest(req protocol.ExploreActionRequest) error {
+	if len(req.KindID) > maxExploreActionKeyBytes {
+		return actionValidationError("kindId exceeds 256 bytes", "kindId", "max length is 256 bytes")
+	}
+	if len(req.Title) > 512 {
+		return actionValidationError("title exceeds 512 bytes", "title", "max length is 512 bytes")
+	}
+	if len(req.Value) > maxExploreActionValueBytes {
+		return actionValidationError("value exceeds 16384 bytes", "value", "max length is 16384 bytes")
+	}
+	if len(req.Values) > maxExploreActionValuesLen {
+		return actionValidationError("values exceeds 128 entries", "values", "max entries is 128")
+	}
+	for k, v := range req.Values {
+		if len(k) > maxExploreActionKeyBytes {
+			return actionValidationError("values key exceeds 256 bytes", "values", "key max length is 256 bytes")
+		}
+		if len(v) > maxExploreActionValueBytes {
+			return actionValidationError("values entry exceeds 16384 bytes", "values", "value max length is 16384 bytes")
+		}
+	}
+	return nil
+}
+
+func actionValidationError(detail, field, msg string) protocol.Problem {
+	return protocol.Problem{
+		Type:   "urn:bookroom:problem:" + protocol.ProblemCodeValidationFailed,
+		Title:  http.StatusText(http.StatusBadRequest),
+		Status: http.StatusBadRequest,
+		Code:   protocol.ProblemCodeValidationFailed,
+		Detail: detail,
+		FieldErrors: []protocol.FieldError{{
+			Field:   field,
+			Message: msg,
+		}},
+	}
+}
+
+func normalizeETag(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if strings.HasPrefix(s, "W/\"") && strings.HasSuffix(s, "\"") && len(s) >= 4 {
+		return s
+	}
+	if strings.HasPrefix(s, "w/\"") && strings.HasSuffix(s, "\"") && len(s) >= 4 {
+		return "W/" + s[2:]
+	}
+	if strings.HasPrefix(s, "\"") && strings.HasSuffix(s, "\"") && len(s) >= 2 {
+		return s
+	}
+	return strconv.Quote(s)
+}
+
+func etagMatchesIfNoneMatch(inm, canonicalETag string) bool {
+	trimmed := strings.TrimSpace(inm)
+	if trimmed == "" || canonicalETag == "" {
+		return false
+	}
+	target := stripWeakPrefix(canonicalETag)
+	for _, tok := range splitETagList(trimmed) {
+		if tok == "*" {
+			return true
+		}
+		if stripWeakPrefix(tok) == target {
+			return true
+		}
+	}
+	return false
+}
+
+func stripWeakPrefix(etag string) string {
+	if strings.HasPrefix(etag, "W/") || strings.HasPrefix(etag, "w/") {
+		return etag[2:]
+	}
+	return etag
+}
+
+func splitETagList(raw string) []string {
+	var out []string
+	var start int
+	inQuote := false
+	escaped := false
+	for i := 0; i < len(raw); i++ {
+		ch := raw[i]
+		if inQuote {
+			if escaped {
+				escaped = false
+			} else if ch == '\\' {
+				escaped = true
+			} else if ch == '"' {
+				inQuote = false
+			}
+			continue
+		}
+		if ch == '"' {
+			inQuote = true
+			continue
+		}
+		if ch == ',' {
+			if tok := strings.TrimSpace(raw[start:i]); tok != "" {
+				out = append(out, tok)
+			}
+			start = i + 1
+		}
+	}
+	if tok := strings.TrimSpace(raw[start:]); tok != "" {
+		out = append(out, tok)
+	}
+	return out
 }
 
 func normalizeBookPage(page protocol.BookPage) protocol.BookPage {
@@ -661,13 +890,7 @@ func normalizeBookPage(page protocol.BookPage) protocol.BookPage {
 }
 
 func normalizeBook(b protocol.Book) protocol.Book {
-	if b.Authors == nil {
-		b.Authors = []string{}
-	}
-	if b.Tags == nil {
-		b.Tags = []string{}
-	}
-	return b
+	return protocol.NormalizeBook(b)
 }
 
 func writeJSON(w http.ResponseWriter, status int, body any) {
@@ -733,12 +956,24 @@ func collectStreamToPage(ctx context.Context, q protocol.SearchBooksQuery, ss St
 				total = &v
 			}
 		case protocol.FrameError:
+			code := f.Code
+			if code == "" {
+				code = protocol.ProblemCodeUpstreamError
+			}
+			status, retryable := protocol.ProblemStatusForCode(code)
+			detail := f.Message
+			if detail == "" {
+				detail = http.StatusText(status)
+			}
 			return protocol.Problem{
-				Type:   "urn:bookroom:problem:" + f.Code,
-				Title:  http.StatusText(http.StatusBadGateway),
-				Status: http.StatusBadGateway,
-				Code:   f.Code,
-				Detail: f.Message,
+				Type:              "urn:bookroom:problem:" + code,
+				Title:             http.StatusText(status),
+				Status:            status,
+				Code:              code,
+				Detail:            detail,
+				Retryable:         retryable,
+				RetryAfterSeconds: f.RetryAfterSeconds,
+				ChallengeKind:     f.ChallengeKind,
 			}
 		}
 		return nil

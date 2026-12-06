@@ -13,9 +13,10 @@ import (
 
 var (
 	bracketBlockRe      = regexp.MustCompile(`[【\[（(]([^】\]）)]*)[】\]）)]`)
-	cjkVolRe            = regexp.MustCompile(`第\s*[0-9一二三四五六七八九十百千万两]+\s*[部卷册集回季]`)
+	cjkVolRe            = regexp.MustCompile(`第\s*[0-9一二三四五六七八九十百千万两]+\s*[部卷册冊集回季]`)
 	enVolRe             = regexp.MustCompile(`(?i)\b(?:vol\.?|volume|book|part|pt\.?)\s*([0-9]+|[ivxlcdm]+)\b`)
-	editionTailRe       = regexp.MustCompile(`(?i)(?:精校版?|校对版?|全本|完结版?|完本|未删节版?|实体版?|出版版?|珍藏版?|典藏版?|插图版?|修订版?|文字版?|排版版?|手打版?|合集|epub|txt|pdf|mobi|azw3?)$`)
+	enVolWordRe         = regexp.MustCompile(`(?i)\b(?:vol\.?|volume)\s*([0-9]+|[ivxlcdm]+)\b`)
+	editionTailRe       = regexp.MustCompile(`(?i)(?:精校版?|校[对對]版?|全本|完[结結]版?|未[删刪][节節]版?|[实實][体體]版?|出版版?|珍藏版?|典藏版?|插[图圖]版?|修[订訂]版?|文字版?|排版版?|手打版?|合集|epub|txt|pdf|mobi|azw3?)$`)
 	authorLabelPrefixRe = regexp.MustCompile(`(?i)^(?:作\s*者|author)\s*[:：]\s*`)
 	authorTagRe         = regexp.MustCompile(`^[【\[（(][^】\]）)]{1,8}[】\]）)]\s*`)
 	authorRoleRe        = regexp.MustCompile(`\s*(?:著|编著|编|译|整理|绘|原著)$`)
@@ -222,6 +223,7 @@ func (s *Scorer) normalizeTitleForMatch(title string) string {
 		candidate = trimmed
 	}
 
+	candidate = enVolWordRe.ReplaceAllString(candidate, "vol $1")
 	return collapseMatchRunes(candidate)
 }
 
@@ -280,14 +282,15 @@ func (s *Scorer) score(rawQuery string, c Candidate) float64 {
 			compactAuthors[i] = compactMatchForm(a)
 		}
 	}
-	compactAuthorsJoined := compactMatchForm(strings.ReplaceAll(normAuthorsJoined, "|", " "))
 
 	tokens := s.splitQueryTokens(rawQuery)
 
+	isExactTitle := (normTitle != "" && normQuery != "" && normTitle == normQuery) ||
+		(compactTitle != "" && compactQuery != "" && compactTitle == compactQuery)
+
 	var titleScore float64
 	switch {
-	case (normTitle != "" && normQuery != "" && normTitle == normQuery) ||
-		(compactTitle != "" && compactQuery != "" && compactTitle == compactQuery):
+	case isExactTitle:
 		titleScore = 1000
 	case normQuery != "" && strings.HasPrefix(normTitle, normQuery):
 		extra := max(0, utf8.RuneCountInString(normTitle)-utf8.RuneCountInString(normQuery))
@@ -308,13 +311,16 @@ func (s *Scorer) score(rawQuery string, c Candidate) float64 {
 			if tok == "" {
 				continue
 			}
-			if strings.Contains(compactTitle, tok) || strings.Contains(normTitle, tok) {
+			if containsToken(normTitle, compactTitle, tok) {
 				inTitle++
 				inCombined++
 				continue
 			}
-			if strings.Contains(compactAuthorsJoined, tok) || strings.Contains(normAuthorsJoined, tok) {
-				inCombined++
+			for i := range normAuthors {
+				if containsToken(normAuthors[i], compactAuthors[i], tok) {
+					inCombined++
+					break
+				}
 			}
 		}
 		if inTitle == len(tokens) {
@@ -342,6 +348,47 @@ func (s *Scorer) score(rawQuery string, c Candidate) float64 {
 			authorScore = 300
 		}
 	}
+	if authorScore == 0 && len(tokens) > 1 && len(normAuthors) > 0 {
+		for _, tok := range tokens {
+			if tok == "" {
+				continue
+			}
+			for i, a := range normAuthors {
+				ca := compactAuthors[i]
+				if a == tok || ca == tok {
+					authorScore = 300
+					break
+				}
+				if containsToken(a, ca, tok) && authorScore < 200 {
+					authorScore = 200
+				}
+			}
+			if authorScore >= 300 {
+				break
+			}
+		}
+	}
+	// Boost multi-token "<title> <author>" matches when the title itself matches a query token exactly.
+	if len(tokens) > 1 && titleScore == 340 && authorScore >= 300 &&
+		((normTitle != "" && slices.Contains(tokens, normTitle)) || (compactTitle != "" && slices.Contains(tokens, compactTitle))) {
+		titleScore = 440
+	}
+	// Support single-token spaceless CJK "<title><author>" queries like "三体刘慈欣".
+	if len(tokens) <= 1 && titleScore == 0 && authorScore == 0 &&
+		compactTitle != "" && utf8.RuneCountInString(compactTitle) >= 2 && strings.Contains(compactQuery, compactTitle) {
+		restQuery := strings.Replace(compactQuery, compactTitle, "\x00", 1)
+		for _, ca := range compactAuthors {
+			if utf8.RuneCountInString(ca) >= 2 && strings.Contains(restQuery, ca) {
+				authorScore = 300
+				if utf8.RuneCountInString(compactQuery) == utf8.RuneCountInString(compactTitle)+utf8.RuneCountInString(ca) {
+					titleScore = 440
+				} else {
+					titleScore = 340
+				}
+				break
+			}
+		}
+	}
 
 	var descScore float64
 	if c.Description != "" {
@@ -361,13 +408,19 @@ func (s *Scorer) score(rawQuery string, c Candidate) float64 {
 	var noisePenalty float64
 	rawTitleRunes := utf8.RuneCountInString(strings.TrimSpace(c.Title))
 	normTitleRunes := utf8.RuneCountInString(normTitle)
-	if strings.ContainsAny(c.Title, "\r\n") || rawTitleRunes > 60 {
+	excessBeyondQuery := max(0, rawTitleRunes-utf8.RuneCountInString(normQuery))
+	if strings.ContainsAny(c.Title, "\r\n") || (!isExactTitle && rawTitleRunes > 60 && excessBeyondQuery > 30) {
 		noisePenalty += 400
 	} else if extraNoise := rawTitleRunes - normTitleRunes; extraNoise > 12 {
 		noisePenalty += float64(min(120, (extraNoise-12)*3))
 	}
 
-	return primaryMatch + descScore + s.consensusAndQualityBonus(c) - noisePenalty
+	var qualityBonus float64
+	if primaryMatch > 0 || descScore > 0 {
+		qualityBonus = s.consensusAndQualityBonus(c)
+	}
+
+	return primaryMatch + descScore + qualityBonus - noisePenalty
 }
 
 func (s *Scorer) consensusAndQualityBonus(c Candidate) float64 {
@@ -393,9 +446,30 @@ func (s *Scorer) splitQueryTokens(rawQuery string) []string {
 	if simp == "" {
 		return nil
 	}
-	parts := strings.FieldsFunc(simp, func(r rune) bool {
-		return unicode.IsSpace(r) || unicode.IsPunct(r) || unicode.IsSymbol(r)
-	})
+	var parts []string
+	var cur strings.Builder
+	prevTechBase := false
+	flush := func() {
+		if cur.Len() > 0 {
+			parts = append(parts, cur.String())
+			cur.Reset()
+		}
+		prevTechBase = false
+	}
+	for _, r := range simp {
+		if (r == '+' || r == '#') && prevTechBase {
+			cur.WriteRune(r)
+			prevTechBase = true
+			continue
+		}
+		if unicode.IsSpace(r) || unicode.IsPunct(r) || unicode.IsSymbol(r) {
+			flush()
+			continue
+		}
+		cur.WriteRune(r)
+		prevTechBase = isASCIIAlnum(r)
+	}
+	flush()
 	if len(parts) == 0 {
 		return nil
 	}
@@ -407,6 +481,58 @@ func (s *Scorer) splitQueryTokens(rawQuery string) []string {
 		}
 	}
 	return out
+}
+
+func isASCIIAlnum(r rune) bool {
+	return (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9')
+}
+
+func isASCIIWord(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if !isASCIITokenByte(s[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func isASCIITokenByte(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '+' || b == '#'
+}
+
+func containsBoundedASCIIToken(haystack, tok string) bool {
+	if haystack == "" || tok == "" {
+		return false
+	}
+	start := 0
+	for start <= len(haystack)-len(tok) {
+		idx := strings.Index(haystack[start:], tok)
+		if idx < 0 {
+			return false
+		}
+		pos := start + idx
+		leftOK := pos == 0 || !isASCIITokenByte(haystack[pos-1])
+		rightPos := pos + len(tok)
+		rightOK := rightPos == len(haystack) || !isASCIITokenByte(haystack[rightPos])
+		if leftOK && rightOK {
+			return true
+		}
+		start = pos + 1
+	}
+	return false
+}
+
+func containsToken(norm, compact, tok string) bool {
+	if tok == "" {
+		return false
+	}
+	if isASCIIWord(tok) && len(tok) <= 2 {
+		return containsBoundedASCIIToken(norm, tok)
+	}
+	return strings.Contains(compact, tok) || strings.Contains(norm, tok)
 }
 
 func compactMatchForm(s string) string {
@@ -429,12 +555,21 @@ func collapseMatchRunes(s string) string {
 	b.Grow(len(s))
 	prevSpace := true
 	prevCJK := false
+	prevTechBase := false
 	for _, r := range strings.ToLower(s) {
+		if (r == '+' || r == '#') && prevTechBase {
+			b.WriteRune(r)
+			prevSpace = false
+			prevCJK = false
+			prevTechBase = true
+			continue
+		}
 		if unicode.IsSpace(r) || unicode.IsPunct(r) || unicode.IsSymbol(r) {
 			if !prevSpace && !prevCJK {
 				b.WriteByte(' ')
 			}
 			prevSpace = true
+			prevTechBase = false
 			continue
 		}
 		isCJK := unicode.Is(unicode.Han, r) ||
@@ -451,6 +586,7 @@ func collapseMatchRunes(s string) string {
 		b.WriteRune(r)
 		prevSpace = false
 		prevCJK = isCJK
+		prevTechBase = isASCIIAlnum(r)
 	}
 	return strings.TrimSpace(spaceRunRe.ReplaceAllString(b.String(), " "))
 }

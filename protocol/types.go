@@ -3,6 +3,7 @@
 package protocol
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -68,6 +69,16 @@ const (
 func IsValidWorkType(raw string) bool {
 	switch WorkType(raw) {
 	case WorkTypeUnknown, WorkTypePublished, WorkTypeWebnovel, WorkTypeComic, WorkTypeDocument:
+		return true
+	default:
+		return false
+	}
+}
+
+// IsValidReadingStatus reports whether raw matches a supported BookRoom reading status.
+func IsValidReadingStatus(raw string) bool {
+	switch raw {
+	case "unread", "reading", "finished", "abandoned":
 		return true
 	default:
 		return false
@@ -182,12 +193,12 @@ type Book struct {
 	Tags               []string         `json:"tags"`
 	PageCount          *int             `json:"pageCount,omitempty"`
 	WorkType           WorkType         `json:"workType"`
-	LockedFields       []string         `json:"lockedFields,omitempty"`
+	LockedFields       []string         `json:"lockedFields"`
 	MetadataSource     string           `json:"metadataSource,omitempty"`
 	Webnovel           *WebnovelInfo    `json:"webnovel,omitempty"`
-	AddedAt            time.Time        `json:"addedAt,omitzero"`
-	UpdatedAt          time.Time        `json:"updatedAt,omitzero"`
-	State              *BookState       `json:"state,omitempty"`
+	AddedAt            time.Time        `json:"addedAt"`
+	UpdatedAt          time.Time        `json:"updatedAt"`
+	State              *BookState       `json:"state"`
 	Source             *BookSourceLabel `json:"source,omitempty"`
 	SourceID           string           `json:"sourceId,omitempty"`
 	SourceName         string           `json:"sourceName,omitempty"`
@@ -205,6 +216,37 @@ type Book struct {
 	VerifiedPartialMD5 string           `json:"verifiedPartialMd5,omitempty"`
 	Alternates         []BookAlternate  `json:"alternates,omitempty"`
 	Score              *float64         `json:"score,omitempty"`
+}
+
+// NormalizeBook ensures required OpenAPI slice/object fields on b are non-nil
+// so wire serialization emits empty JSON arrays/objects instead of null.
+func NormalizeBook(b Book) Book {
+	if b.Authors == nil {
+		b.Authors = []string{}
+	}
+	if b.Tags == nil {
+		b.Tags = []string{}
+	}
+	if b.LockedFields == nil {
+		b.LockedFields = []string{}
+	}
+	if b.State == nil {
+		b.State = &BookState{}
+	}
+	return b
+}
+
+// MarshalJSON ensures required OpenAPI fields (authors, tags, lockedFields, state)
+// are serialized as non-null arrays/objects even when left nil by callers.
+func (b Book) MarshalJSON() ([]byte, error) {
+	type bookAlias Book
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(bookAlias(NormalizeBook(b))); err != nil {
+		return nil, err
+	}
+	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), nil
 }
 
 // BookAlternate represents an alternate candidate version or upstream source for a work.
@@ -293,6 +335,43 @@ func (p Problem) Error() string {
 		return fmt.Sprintf("HTTP %d: %s", p.Status, p.Title)
 	}
 	return fmt.Sprintf("HTTP %d", p.Status)
+}
+
+// ProblemStatusForCode maps a canonical BookRoom ProblemCode to its standard HTTP status
+// and default retryable flag.
+func ProblemStatusForCode(code string) (status int, retryable bool) {
+	switch code {
+	case ProblemCodeBadRequest, ProblemCodeValidationFailed:
+		return http.StatusBadRequest, false
+	case ProblemCodeUnauthorized, ProblemCodeAuthRequired:
+		return http.StatusUnauthorized, false
+	case ProblemCodeForbidden:
+		return http.StatusForbidden, false
+	case ProblemCodeNotFound:
+		return http.StatusNotFound, false
+	case ProblemCodeConflict:
+		return http.StatusConflict, false
+	case ProblemCodeTooLarge:
+		return http.StatusRequestEntityTooLarge, false
+	case ProblemCodeUnsupportedMedia:
+		return http.StatusUnsupportedMediaType, false
+	case ProblemCodeSessionExpired, ProblemCodeChallengeRequired, ProblemCodeSSRFBlocked:
+		return http.StatusUnprocessableEntity, false
+	case ProblemCodeRateLimited, ProblemCodeFloodWait, ProblemCodeQuotaExhausted:
+		return http.StatusTooManyRequests, true
+	case ProblemCodeInternalError:
+		return http.StatusInternalServerError, false
+	case ProblemCodeNotImplemented:
+		return http.StatusNotImplemented, false
+	case ProblemCodeSourceDisabled, ProblemCodeSourceNotReady:
+		return http.StatusServiceUnavailable, false
+	case ProblemCodeTimeout:
+		return http.StatusGatewayTimeout, true
+	case ProblemCodeUpstreamError:
+		return http.StatusBadGateway, true
+	default:
+		return http.StatusBadGateway, false
+	}
 }
 
 // WriteProblem writes p to w as an RFC 9457 application/problem+json response.

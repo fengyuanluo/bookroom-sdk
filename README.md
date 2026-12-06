@@ -49,7 +49,8 @@ See [`examples/simple-provider/main.go`](./examples/simple-provider/main.go):
 handler := provider.NewHandler(
     myProvider,
     provider.WithDefaultCORS(),
-    provider.WithBearerToken("optional-secret"),
+    // Omit WithBearerToken for unauthenticated public access; an empty token fails closed (401).
+    provider.WithBearerToken("your-secret-token"),
 )
 log.Fatal(http.ListenAndServe(":8090", handler))
 ```

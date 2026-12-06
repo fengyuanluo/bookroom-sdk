@@ -3,11 +3,14 @@
 package explore
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"math"
 	"net/url"
 	"regexp"
@@ -17,6 +20,8 @@ import (
 
 	"github.com/fengyuanluo/bookroom-sdk/protocol"
 )
+
+const maxExploreCursorPage = 100000
 
 var (
 	legacySepRe   = regexp.MustCompile(`(&&|\r?\n)+`)
@@ -54,52 +59,232 @@ func (k RawKind) EffectiveStyle() protocol.FlexChildStyle {
 	return DefaultFlexChildStyle()
 }
 
+type flexString string
+
+func (fs *flexString) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		*fs = ""
+		return nil
+	}
+	if trimmed[0] == '"' {
+		var s string
+		if err := json.Unmarshal(trimmed, &s); err != nil {
+			return err
+		}
+		*fs = flexString(s)
+		return nil
+	}
+	if bytes.Equal(trimmed, []byte("true")) {
+		*fs = "true"
+		return nil
+	}
+	if bytes.Equal(trimmed, []byte("false")) {
+		*fs = "false"
+		return nil
+	}
+	if trimmed[0] == '-' || (trimmed[0] >= '0' && trimmed[0] <= '9') {
+		var num json.Number
+		dec := json.NewDecoder(bytes.NewReader(trimmed))
+		dec.UseNumber()
+		if err := dec.Decode(&num); err == nil {
+			var extra any
+			if dec.Decode(&extra) == io.EOF {
+				*fs = flexString(num.String())
+				return nil
+			}
+		}
+	}
+	return fmt.Errorf("explore: cannot coerce %s into string", string(trimmed))
+}
+
+type flexFloat64 struct {
+	set bool
+	val float64
+}
+
+func (ff *flexFloat64) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		ff.set = false
+		return nil
+	}
+	if trimmed[0] == '"' {
+		var s string
+		if err := json.Unmarshal(trimmed, &s); err != nil {
+			return err
+		}
+		s = strings.TrimSpace(s)
+		if s == "" {
+			ff.set = false
+			return nil
+		}
+		v, err := strconv.ParseFloat(s, 64)
+		if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
+			return fmt.Errorf("explore: invalid float string %q", s)
+		}
+		ff.set = true
+		ff.val = v
+		return nil
+	}
+	var v float64
+	if err := json.Unmarshal(trimmed, &v); err != nil {
+		return err
+	}
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return errors.New("explore: invalid float value")
+	}
+	ff.set = true
+	ff.val = v
+	return nil
+}
+
+type flexInt struct {
+	set bool
+	val int
+}
+
+func (fi *flexInt) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		fi.set = false
+		return nil
+	}
+	if trimmed[0] == '"' {
+		var s string
+		if err := json.Unmarshal(trimmed, &s); err != nil {
+			return err
+		}
+		s = strings.TrimSpace(s)
+		if s == "" {
+			fi.set = false
+			return nil
+		}
+		v, err := strconv.Atoi(s)
+		if err != nil {
+			return err
+		}
+		fi.set = true
+		fi.val = v
+		return nil
+	}
+	var v int
+	if err := json.Unmarshal(trimmed, &v); err == nil {
+		fi.set = true
+		fi.val = v
+		return nil
+	}
+	var f float64
+	if err := json.Unmarshal(trimmed, &f); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) && math.Trunc(f) == f && f >= float64(math.MinInt) && f <= float64(math.MaxInt) {
+		fi.set = true
+		fi.val = int(f)
+		return nil
+	}
+	return fmt.Errorf("explore: cannot coerce %s into int", string(trimmed))
+}
+
+type flexBool struct {
+	set bool
+	val bool
+}
+
+func (fb *flexBool) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		fb.set = false
+		return nil
+	}
+	if bytes.Equal(trimmed, []byte("true")) {
+		fb.set = true
+		fb.val = true
+		return nil
+	}
+	if bytes.Equal(trimmed, []byte("false")) {
+		fb.set = true
+		fb.val = false
+		return nil
+	}
+	if trimmed[0] == '"' {
+		var s string
+		if err := json.Unmarshal(trimmed, &s); err != nil {
+			return err
+		}
+		s = strings.TrimSpace(s)
+		if s == "" {
+			fb.set = false
+			return nil
+		}
+		v, err := strconv.ParseBool(s)
+		if err != nil {
+			return err
+		}
+		fb.set = true
+		fb.val = v
+		return nil
+	}
+	var n float64
+	if err := json.Unmarshal(trimmed, &n); err == nil {
+		if n == 0 {
+			fb.set = true
+			fb.val = false
+			return nil
+		}
+		if n == 1 {
+			fb.set = true
+			fb.val = true
+			return nil
+		}
+	}
+	return fmt.Errorf("explore: cannot coerce %s into bool", string(trimmed))
+}
+
 type rawStyleJSON struct {
-	LayoutFlexGrow         *float64 `json:"layout_flexGrow"`
-	LayoutFlexShrink       *float64 `json:"layout_flexShrink"`
-	LayoutAlignSelf        *string  `json:"layout_alignSelf"`
-	LayoutJustifySelf      *string  `json:"layout_justifySelf"`
-	LayoutFlexBasisPercent *float64 `json:"layout_flexBasisPercent"`
-	LayoutWrapBefore       *bool    `json:"layout_wrapBefore"`
-	Span                   *int     `json:"span"`
+	LayoutFlexGrow         *flexFloat64 `json:"layout_flexGrow"`
+	LayoutFlexShrink       *flexFloat64 `json:"layout_flexShrink"`
+	LayoutAlignSelf        *flexString  `json:"layout_alignSelf"`
+	LayoutJustifySelf      *flexString  `json:"layout_justifySelf"`
+	LayoutFlexBasisPercent *flexFloat64 `json:"layout_flexBasisPercent"`
+	LayoutWrapBefore       *flexBool    `json:"layout_wrapBefore"`
+	Span                   *flexInt     `json:"span"`
 }
 
 // UnmarshalJSON decodes a Legado ExploreKind JSON object leniently:
 //   - null entries inside chars are filtered out
+//   - scalar numbers/bools/strings are coerced where valid (matching GSON leniency)
 //   - omitted type defaults to "url"
 //   - omitted style.layout_flexShrink defaults to 1
 //   - omitted style.layout_flexBasisPercent defaults to -1
 //   - omitted style.layout_alignSelf defaults to "auto"
 func (k *RawKind) UnmarshalJSON(data []byte) error {
 	var aux struct {
-		Title    *string       `json:"title"`
-		URL      *string       `json:"url"`
-		Type     *string       `json:"type"`
-		Action   *string       `json:"action"`
-		Chars    []*string     `json:"chars"`
-		Default  *string       `json:"default"`
-		ViewName *string       `json:"viewName"`
+		Title    *flexString   `json:"title"`
+		URL      *flexString   `json:"url"`
+		Type     *flexString   `json:"type"`
+		Action   *flexString   `json:"action"`
+		Chars    []*flexString `json:"chars"`
+		Default  *flexString   `json:"default"`
+		ViewName *flexString   `json:"viewName"`
 		Style    *rawStyleJSON `json:"style"`
 	}
 	if err := json.Unmarshal(data, &aux); err != nil {
 		return err
 	}
 
-	k.Title = derefString(aux.Title)
-	k.URL = derefString(aux.URL)
-	k.Type = strings.TrimSpace(derefString(aux.Type))
+	k.Title = derefFlexString(aux.Title)
+	k.URL = derefFlexString(aux.URL)
+	k.Type = strings.TrimSpace(derefFlexString(aux.Type))
 	if k.Type == "" {
 		k.Type = string(protocol.ExploreKindURL)
 	}
-	k.Action = derefString(aux.Action)
-	k.Default = derefString(aux.Default)
-	k.ViewName = derefString(aux.ViewName)
+	k.Action = derefFlexString(aux.Action)
+	k.Default = derefFlexString(aux.Default)
+	k.ViewName = derefFlexString(aux.ViewName)
 
 	if aux.Chars != nil {
 		filtered := make([]string, 0, len(aux.Chars))
 		for _, ch := range aux.Chars {
 			if ch != nil {
-				filtered = append(filtered, *ch)
+				filtered = append(filtered, string(*ch))
 			}
 		}
 		k.Chars = filtered
@@ -109,26 +294,26 @@ func (k *RawKind) UnmarshalJSON(data []byte) error {
 
 	if aux.Style != nil {
 		st := DefaultFlexChildStyle()
-		if aux.Style.LayoutFlexGrow != nil {
-			st.LayoutFlexGrow = *aux.Style.LayoutFlexGrow
+		if aux.Style.LayoutFlexGrow != nil && aux.Style.LayoutFlexGrow.set {
+			st.LayoutFlexGrow = aux.Style.LayoutFlexGrow.val
 		}
-		if aux.Style.LayoutFlexShrink != nil {
-			st.LayoutFlexShrink = *aux.Style.LayoutFlexShrink
+		if aux.Style.LayoutFlexShrink != nil && aux.Style.LayoutFlexShrink.set {
+			st.LayoutFlexShrink = aux.Style.LayoutFlexShrink.val
 		}
-		if aux.Style.LayoutAlignSelf != nil && *aux.Style.LayoutAlignSelf != "" {
-			st.LayoutAlignSelf = *aux.Style.LayoutAlignSelf
+		if aux.Style.LayoutAlignSelf != nil && string(*aux.Style.LayoutAlignSelf) != "" {
+			st.LayoutAlignSelf = string(*aux.Style.LayoutAlignSelf)
 		}
 		if aux.Style.LayoutJustifySelf != nil {
-			st.LayoutJustifySelf = *aux.Style.LayoutJustifySelf
+			st.LayoutJustifySelf = string(*aux.Style.LayoutJustifySelf)
 		}
-		if aux.Style.LayoutFlexBasisPercent != nil {
-			st.LayoutFlexBasisPercent = *aux.Style.LayoutFlexBasisPercent
+		if aux.Style.LayoutFlexBasisPercent != nil && aux.Style.LayoutFlexBasisPercent.set {
+			st.LayoutFlexBasisPercent = aux.Style.LayoutFlexBasisPercent.val
 		}
-		if aux.Style.LayoutWrapBefore != nil {
-			st.LayoutWrapBefore = *aux.Style.LayoutWrapBefore
+		if aux.Style.LayoutWrapBefore != nil && aux.Style.LayoutWrapBefore.set {
+			st.LayoutWrapBefore = aux.Style.LayoutWrapBefore.val
 		}
-		if aux.Style.Span != nil {
-			st.Span = *aux.Style.Span
+		if aux.Style.Span != nil && aux.Style.Span.set {
+			st.Span = aux.Style.Span.val
 		}
 		k.Style = &st
 	} else {
@@ -137,23 +322,23 @@ func (k *RawKind) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-func derefString(p *string) string {
+func derefFlexString(p *flexString) string {
 	if p == nil {
 		return ""
 	}
-	return *p
+	return string(*p)
 }
 
 // ParseKinds parses Legado exploreUrl definitions in either JSON array format
-// (with forgiving trailing-comma cleanup) or legacy `title::url` segments separated
-// by `&&` or newlines.
+// (with forgiving JS comment stripping, single quotes, unquoted keys, trailing commas,
+// and GSON-style scalar coercion) or legacy `title::url` segments separated by `&&` or newlines.
 func ParseKinds(raw string) ([]RawKind, error) {
-	trimmed := strings.TrimSpace(raw)
+	trimmed := strings.TrimSpace(strings.TrimPrefix(raw, "\uFEFF"))
 	if trimmed == "" {
 		return nil, nil
 	}
-	if strings.HasPrefix(trimmed, "[") {
-		cleaned := stripTrailingJSONCommas(trimmed)
+	if looksLikeJSONArray(trimmed) {
+		cleaned := normalizeLenientJSON(trimmed)
 		var kinds []RawKind
 		if err := json.Unmarshal([]byte(cleaned), &kinds); err != nil {
 			return nil, fmt.Errorf("explore: decode kinds JSON: %w", err)
@@ -176,6 +361,186 @@ func ParseKinds(raw string) ([]RawKind, error) {
 		})
 	}
 	return kinds, nil
+}
+
+func looksLikeJSONArray(s string) bool {
+	i := 0
+	for i < len(s) {
+		ch := s[i]
+		if ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' {
+			i++
+			continue
+		}
+		if ch == '/' && i+1 < len(s) {
+			if s[i+1] == '/' {
+				i += 2
+				for i < len(s) && s[i] != '\n' {
+					i++
+				}
+				continue
+			}
+			if s[i+1] == '*' {
+				i += 2
+				for i+1 < len(s) && !(s[i] == '*' && s[i+1] == '/') {
+					i++
+				}
+				if i+1 < len(s) {
+					i += 2
+				} else {
+					i = len(s)
+				}
+				continue
+			}
+		}
+		return ch == '['
+	}
+	return false
+}
+
+func normalizeLenientJSON(src string) string {
+	step1 := stripCommentsAndNormalizeQuotes(src)
+	step2 := quoteUnquotedJSONKeys(step1)
+	return stripTrailingJSONCommas(step2)
+}
+
+func stripCommentsAndNormalizeQuotes(src string) string {
+	var b strings.Builder
+	b.Grow(len(src))
+	var quote byte
+	escaped := false
+
+	for i := 0; i < len(src); i++ {
+		ch := src[i]
+		if quote != 0 {
+			if escaped {
+				if ch == '\'' {
+					b.WriteByte('\'')
+				} else {
+					b.WriteByte('\\')
+					b.WriteByte(ch)
+				}
+				escaped = false
+				continue
+			}
+			if ch == '\\' {
+				escaped = true
+				continue
+			}
+			if ch == quote {
+				b.WriteByte('"')
+				quote = 0
+				continue
+			}
+			if quote == '\'' && ch == '"' {
+				b.WriteString(`\"`)
+				continue
+			}
+			b.WriteByte(ch)
+			continue
+		}
+
+		if ch == '/' && i+1 < len(src) {
+			if src[i+1] == '/' {
+				i += 2
+				for i < len(src) && src[i] != '\n' {
+					i++
+				}
+				if i < len(src) && src[i] == '\n' {
+					b.WriteByte('\n')
+				}
+				continue
+			}
+			if src[i+1] == '*' {
+				i += 2
+				for i+1 < len(src) && !(src[i] == '*' && src[i+1] == '/') {
+					i++
+				}
+				if i+1 < len(src) {
+					i++
+				}
+				b.WriteByte(' ')
+				continue
+			}
+		}
+		if ch == '"' || ch == '\'' {
+			quote = ch
+			b.WriteByte('"')
+			continue
+		}
+		b.WriteByte(ch)
+	}
+	if escaped {
+		b.WriteByte('\\')
+	}
+	return b.String()
+}
+
+func quoteUnquotedJSONKeys(src string) string {
+	var b strings.Builder
+	b.Grow(len(src))
+	inString := false
+	escaped := false
+	afterBraceOrComma := false
+
+	for i := 0; i < len(src); i++ {
+		ch := src[i]
+		if inString {
+			b.WriteByte(ch)
+			if escaped {
+				escaped = false
+			} else if ch == '\\' {
+				escaped = true
+			} else if ch == '"' {
+				inString = false
+			}
+			continue
+		}
+
+		if ch == '"' {
+			inString = true
+			afterBraceOrComma = false
+			b.WriteByte(ch)
+			continue
+		}
+		if ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' {
+			b.WriteByte(ch)
+			continue
+		}
+		if ch == '{' || ch == ',' {
+			afterBraceOrComma = true
+			b.WriteByte(ch)
+			continue
+		}
+		if afterBraceOrComma && isJSONIdentStart(ch) {
+			j := i + 1
+			for j < len(src) && isJSONIdentPart(src[j]) {
+				j++
+			}
+			k := j
+			for k < len(src) && (src[k] == ' ' || src[k] == '\t' || src[k] == '\n' || src[k] == '\r') {
+				k++
+			}
+			if k < len(src) && src[k] == ':' {
+				b.WriteByte('"')
+				b.WriteString(src[i:j])
+				b.WriteByte('"')
+				i = j - 1
+				afterBraceOrComma = false
+				continue
+			}
+		}
+		afterBraceOrComma = false
+		b.WriteByte(ch)
+	}
+	return b.String()
+}
+
+func isJSONIdentStart(ch byte) bool {
+	return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '_' || ch == '$'
+}
+
+func isJSONIdentPart(ch byte) bool {
+	return isJSONIdentStart(ch) || (ch >= '0' && ch <= '9') || ch == '-'
 }
 
 // stripTrailingJSONCommas removes trailing commas before `]` and `}` outside JSON strings.
@@ -477,16 +842,24 @@ func ApplyPageTemplate(rawURL string, page int, pageParam string) (resolved stri
 		last := 0
 		for _, m := range matches {
 			inner := resolved[m[2]:m[3]]
-			if strings.EqualFold(inner, "js") || strings.EqualFold(inner, "/js") {
+			if !isPageListToken(inner) {
 				continue
 			}
 			paged = true
 			opts := strings.Split(inner, ",")
-			if page > len(opts) {
-				return "", true, true
+			idx := page - 1
+			if idx >= len(opts) {
+				lastOpt := strings.TrimSpace(opts[len(opts)-1])
+				hasTemplatePage := strings.Contains(lastOpt, "{{page}}") ||
+					strings.Contains(resolved[:m[0]], "{{page}}") ||
+					strings.Contains(resolved[m[1]:], "{{page}}")
+				if !hasTemplatePage {
+					return "", true, true
+				}
+				idx = len(opts) - 1
 			}
 			b.WriteString(resolved[last:m[0]])
-			b.WriteString(strings.TrimSpace(opts[page-1]))
+			b.WriteString(strings.TrimSpace(opts[idx]))
 			last = m[1]
 		}
 		if paged {
@@ -509,6 +882,29 @@ func ApplyPageTemplate(rawURL string, page int, pageParam string) (resolved stri
 	}
 
 	return resolved, paged, false
+}
+
+func isPageListToken(inner string) bool {
+	if !strings.Contains(inner, ",") {
+		return false
+	}
+	trimmed := strings.TrimSpace(inner)
+	if trimmed == "" {
+		return false
+	}
+	if strings.HasPrefix(trimmed, "/") || strings.HasPrefix(trimmed, "!") || strings.HasPrefix(trimmed, "?") || strings.HasSuffix(trimmed, "/") {
+		return false
+	}
+	if strings.EqualFold(trimmed, "js") || strings.EqualFold(trimmed, "/js") {
+		return false
+	}
+	// Ignore XML/HTML tags whose attribute values happen to contain commas, e.g. <div class="a,b">.
+	firstComma := strings.IndexByte(trimmed, ',')
+	prefix := trimmed[:firstComma]
+	if idx := strings.IndexAny(prefix, " \t\r\n"); idx > 0 && strings.Contains(prefix[idx:], "=") {
+		return false
+	}
+	return true
 }
 
 func withQueryParam(rawURL, param, value string) string {
@@ -564,7 +960,7 @@ func DecodePageCursor(cursor string) (page int, fingerprint string, ok bool) {
 		}
 	}
 	var payload pageCursorPayload
-	if err := json.Unmarshal(decoded, &payload); err != nil || payload.Page < 1 {
+	if err := json.Unmarshal(decoded, &payload); err != nil || payload.Page < 1 || payload.Page > maxExploreCursorPage {
 		return 0, "", false
 	}
 	return payload.Page, payload.Fingerprint, true

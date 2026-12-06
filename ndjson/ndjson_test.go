@@ -2,7 +2,9 @@ package ndjson_test
 
 import (
 	"bufio"
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -157,5 +159,107 @@ func TestReadStreamLargeLineAndCancellation(t *testing.T) {
 	err = ndjson.ReadStream(ctx, strings.NewReader("{\"type\":\"start\"}\n"), nil)
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+}
+
+func TestWriteBatchNormalizesNilSlicesWithoutMutatingInput(t *testing.T) {
+	rec := httptest.NewRecorder()
+	nw := ndjson.NewWriter(rec)
+
+	in := []protocol.Book{{
+		Hash:     "a_nilslice1234",
+		Title:    "NilFields",
+		Format:   protocol.BookFormatTXT,
+		WorkType: protocol.WorkTypeWebnovel,
+	}}
+	if err := nw.WriteBatch("fast", "p1", "P1", 1, 1, in); err != nil {
+		t.Fatalf("WriteBatch: %v", err)
+	}
+	if in[0].Authors != nil || in[0].Tags != nil || in[0].LockedFields != nil || in[0].State != nil {
+		t.Fatalf("expected caller slice to remain unmutated, got %+v", in[0])
+	}
+
+	raw := rec.Body.String()
+	for _, forbidden := range []string{`"authors":null`, `"tags":null`, `"lockedFields":null`, `"state":null`} {
+		if strings.Contains(raw, forbidden) {
+			t.Fatalf("stream output unexpectedly contained %s in %s", forbidden, raw)
+		}
+	}
+	var frame map[string]any
+	if err := json.Unmarshal(bytes.TrimSpace(rec.Body.Bytes()), &frame); err != nil {
+		t.Fatalf("decode batch JSON: %v", err)
+	}
+	items := frame["items"].([]any)
+	book := items[0].(map[string]any)
+	for _, key := range []string{"authors", "tags", "lockedFields"} {
+		arr, ok := book[key].([]any)
+		if !ok || len(arr) != 0 {
+			t.Fatalf("expected %s to be [], got %#v", key, book[key])
+		}
+	}
+	if st, ok := book["state"].(map[string]any); !ok || len(st) != 0 {
+		t.Fatalf("expected state to be {}, got %#v", book["state"])
+	}
+}
+
+type errFlushWriter struct {
+	header   http.Header
+	buf      bytes.Buffer
+	flushErr error
+	failNext bool
+}
+
+func (w *errFlushWriter) Header() http.Header {
+	if w.header == nil {
+		w.header = make(http.Header)
+	}
+	return w.header
+}
+
+func (w *errFlushWriter) Write(p []byte) (int, error) {
+	return w.buf.Write(p)
+}
+
+func (w *errFlushWriter) WriteHeader(int) {}
+
+func (w *errFlushWriter) FlushError() error {
+	if w.failNext {
+		return w.flushErr
+	}
+	return nil
+}
+
+type noFlushWriter struct {
+	header http.Header
+	buf    bytes.Buffer
+}
+
+func (w *noFlushWriter) Header() http.Header {
+	if w.header == nil {
+		w.header = make(http.Header)
+	}
+	return w.header
+}
+
+func (w *noFlushWriter) Write(p []byte) (int, error) { return w.buf.Write(p) }
+func (w *noFlushWriter) WriteHeader(int)             {}
+
+func TestWriteFrameFlushErrorPropagation(t *testing.T) {
+	brokenPipe := errors.New("broken pipe")
+	ew := &errFlushWriter{flushErr: brokenPipe}
+	nw := ndjson.NewWriter(ew)
+	ew.failNext = true
+
+	if err := nw.WritePing(123); !errors.Is(err, brokenPipe) {
+		t.Fatalf("expected FlushError to propagate from WritePing, got %v", err)
+	}
+	if err := nw.WriteProgress("p1", "P1", 1, 2); !errors.Is(err, brokenPipe) {
+		t.Fatalf("expected FlushError to propagate from WriteProgress, got %v", err)
+	}
+
+	// Non-flushing ResponseWriter returns http.ErrNotSupported internally, which must be ignored.
+	plain := ndjson.NewWriter(&noFlushWriter{})
+	if err := plain.WritePing(123); err != nil {
+		t.Fatalf("expected non-flushing writer not to fail, got %v", err)
 	}
 }

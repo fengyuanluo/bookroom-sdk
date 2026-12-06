@@ -82,6 +82,13 @@ func (w *Writer) WriteFrame(frame protocol.StreamFrame) error {
 	if w == nil || w.enc == nil {
 		return errors.New("ndjson: nil writer")
 	}
+	if frame.Type == protocol.FrameBatch && len(frame.Items) > 0 {
+		items := make([]protocol.Book, len(frame.Items))
+		for i, b := range frame.Items {
+			items[i] = protocol.NormalizeBook(b)
+		}
+		frame.Items = items
+	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
@@ -89,7 +96,9 @@ func (w *Writer) WriteFrame(frame protocol.StreamFrame) error {
 		return err
 	}
 	if w.rc != nil {
-		_ = w.rc.Flush()
+		if err := w.rc.Flush(); err != nil && !errors.Is(err, http.ErrNotSupported) {
+			return err
+		}
 	}
 	return nil
 }

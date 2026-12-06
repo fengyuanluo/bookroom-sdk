@@ -1,11 +1,14 @@
 package client_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/fengyuanluo/bookroom-sdk/client"
@@ -88,5 +91,252 @@ func TestClientValidationAndFallbackBehavior(t *testing.T) {
 	prob, ok := err.(protocol.Problem)
 	if !ok || prob.Code != protocol.ProblemCodeUpstreamError || prob.Detail != "upstream died" {
 		t.Fatalf("expected upstream_error Problem, got %#v", err)
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
+type repeatReader struct {
+	b         byte
+	remaining int64
+}
+
+func (r *repeatReader) Read(p []byte) (int, error) {
+	if r.remaining <= 0 {
+		return 0, io.EOF
+	}
+	n := len(p)
+	if int64(n) > r.remaining {
+		n = int(r.remaining)
+	}
+	for i := 0; i < n; i++ {
+		p[i] = r.b
+	}
+	r.remaining -= int64(n)
+	return n, nil
+}
+
+func TestClientSecurityAndHardening(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. validateIDSegment rejects traversal, empty, whitespace, slash, backslash, and control chars.
+	var hitCount int
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hitCount++
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.URL.Path == "/api/v1/explore/sources/legado%3A123/kinds" || r.URL.RawPath == "/api/v1/explore/sources/legado%3A123/kinds" || r.URL.Path == "/api/v1/explore/sources/legado:123/kinds":
+			_ = json.NewEncoder(w).Encode(protocol.ExploreKindsResponse{
+				SourceID: "legado:123",
+				Kinds:    []protocol.ExploreKind{{ID: "k1", Title: "T", Type: protocol.ExploreKindURL}},
+			})
+		case r.URL.Path == "/api/v1/sources":
+			_ = json.NewEncoder(w).Encode(protocol.SubSourceListResponse{Items: []protocol.SubSource{}, Total: 0})
+		case r.URL.Path == "/api/v1/books":
+			nw := ndjson.NewWriter(w)
+			_ = nw.WriteStart("x", 1, 10)
+			_ = nw.WriteDone(1, 1, 0, 1, nil)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer ts.Close()
+
+	c, err := client.New(ts.URL)
+	if err != nil {
+		t.Fatalf("client.New: %v", err)
+	}
+	for _, badID := range []string{"", ".", "..", "a/b", `a\b`, " id", "id ", "a\x00b", "a\x7fb"} {
+		if _, err := c.GetExploreKinds(ctx, badID); err == nil {
+			t.Fatalf("GetExploreKinds(%q) should fail", badID)
+		}
+		if _, err := c.RunExploreAction(ctx, badID, protocol.ExploreActionRequest{}); err == nil {
+			t.Fatalf("RunExploreAction(%q) should fail", badID)
+		}
+		if _, err := c.GetBookDetail(ctx, badID); err == nil {
+			t.Fatalf("GetBookDetail(%q) should fail", badID)
+		}
+		if _, err := c.ListBookSources(ctx, badID); err == nil {
+			t.Fatalf("ListBookSources(%q) should fail", badID)
+		}
+	}
+	if hitCount != 0 {
+		t.Fatalf("expected 0 HTTP requests for invalid IDs, got %d", hitCount)
+	}
+
+	// Namespaced ID with ':' succeeds.
+	kindsResp, err := c.GetExploreKinds(ctx, "legado:123", client.WithRefresh(true))
+	if err != nil || kindsResp.SourceID != "legado:123" {
+		t.Fatalf("GetExploreKinds(legado:123) = (%+v, %v)", kindsResp, err)
+	}
+
+	// 2. Non-streaming uses default timeout while SearchStream stays unbounded by 30s timeout.
+	rtClient, err := client.New(ts.URL, client.WithHTTPClient(&http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if r.URL.Path == "/api/v1/sources" {
+				if _, hasDeadline := r.Context().Deadline(); !hasDeadline {
+					return nil, errors.New("missing default 30s deadline on ListSources")
+				}
+			}
+			if r.URL.Path == "/api/v1/books" {
+				if _, hasDeadline := r.Context().Deadline(); hasDeadline {
+					return nil, errors.New("unexpected 30s deadline on SearchStream")
+				}
+			}
+			return http.DefaultTransport.RoundTrip(r)
+		}),
+	}))
+	if err != nil {
+		t.Fatalf("client.New rtClient: %v", err)
+	}
+	if _, err := rtClient.ListSources(ctx); err != nil {
+		t.Fatalf("ListSources: %v", err)
+	}
+	if _, err := rtClient.SearchStream(ctx, protocol.SearchBooksQuery{Q: "x"}, nil); err != nil {
+		t.Fatalf("SearchStream: %v", err)
+	}
+
+	// 3. Content-Type check & >32 MiB JSON cap
+	htmlSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = w.Write([]byte("<html>login</html>"))
+	}))
+	defer htmlSrv.Close()
+	htmlCli, _ := client.New(htmlSrv.URL)
+	if _, err := htmlCli.ListSources(ctx); err == nil || !strings.Contains(err.Error(), "Content-Type") {
+		t.Fatalf("expected Content-Type error on HTML ListSources, got %v", err)
+	}
+	if _, err := htmlCli.RunExploreAction(ctx, "src", protocol.ExploreActionRequest{}); err == nil || !strings.Contains(err.Error(), "Content-Type") {
+		t.Fatalf("expected Content-Type error on HTML RunExploreAction, got %v", err)
+	}
+	if _, err := htmlCli.SearchStream(ctx, protocol.SearchBooksQuery{Q: "x"}, nil); err == nil || !strings.Contains(err.Error(), "Content-Type") {
+		t.Fatalf("expected Content-Type error on HTML SearchStream fallback, got %v", err)
+	}
+
+	bigClient, _ := client.New("http://example.com", client.WithHTTPClient(&http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(&repeatReader{b: ' ', remaining: (32 << 20) + 10}),
+			}, nil
+		}),
+	}))
+	if _, err := bigClient.ListSources(ctx); err == nil || !strings.Contains(err.Error(), "exceeds") {
+		t.Fatalf("expected >32MiB cap error, got %v", err)
+	}
+
+	// +json suffix is accepted.
+	plusJSONClient, _ := client.New("http://example.com", client.WithHTTPClient(&http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"application/vnd.api+json"}},
+				Body:       io.NopCloser(bytes.NewReader([]byte(`{"items":[],"total":0}`))),
+			}, nil
+		}),
+	}))
+	if _, err := plusJSONClient.ListSources(ctx); err != nil {
+		t.Fatalf("expected +json Content-Type to succeed, got %v", err)
+	}
+
+	// 4. Redirect hardening: cross-origin header stripping, POST redirect refusal, and https->http downgrade block
+	var crossAuth, crossKey, crossCookie, sameAuth, sameKey string
+	targetCross := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		crossAuth = r.Header.Get("Authorization")
+		crossKey = r.Header.Get("X-Api-Key")
+		crossCookie = r.Header.Get("Cookie")
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(protocol.SubSourceListResponse{Items: []protocol.SubSource{}, Total: 0})
+	}))
+	defer targetCross.Close()
+
+	originSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/cross/api/v1/sources":
+			http.Redirect(w, r, targetCross.URL+"/api/v1/sources", http.StatusFound)
+		case "/crosspost/api/v1/explore/sources/s1/action":
+			http.Redirect(w, r, targetCross.URL+"/action", http.StatusTemporaryRedirect)
+		case "/same/api/v1/sources":
+			http.Redirect(w, r, "/same/final", http.StatusFound)
+		case "/same/final":
+			sameAuth = r.Header.Get("Authorization")
+			sameKey = r.Header.Get("X-Api-Key")
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(protocol.SubSourceListResponse{Items: []protocol.SubSource{}, Total: 0})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer originSrv.Close()
+
+	crossCli, _ := client.New(
+		originSrv.URL+"/cross",
+		client.WithBearerToken("top-secret"),
+		client.WithHeader("X-Api-Key", "api-secret"),
+		client.WithHeader("Cookie", "sid=secret"),
+	)
+	if _, err := crossCli.ListSources(ctx); err != nil {
+		t.Fatalf("cross-origin GET redirect failed: %v", err)
+	}
+	if crossAuth != "" || crossKey != "" || crossCookie != "" {
+		t.Fatalf("cross-origin redirect leaked headers: auth=%q key=%q cookie=%q", crossAuth, crossKey, crossCookie)
+	}
+
+	postRedirCli, _ := client.New(originSrv.URL+"/crosspost", client.WithBearerToken("top-secret"))
+	if _, err := postRedirCli.RunExploreAction(ctx, "s1", protocol.ExploreActionRequest{KindID: "k"}); err == nil {
+		t.Fatal("expected cross-origin 307 POST redirect to be rejected")
+	}
+
+	sameCli, _ := client.New(
+		originSrv.URL+"/same",
+		client.WithBearerToken("top-secret"),
+		client.WithHeader("X-Api-Key", "api-secret"),
+	)
+	if _, err := sameCli.ListSources(ctx); err != nil {
+		t.Fatalf("same-origin GET redirect failed: %v", err)
+	}
+	if sameAuth != "Bearer top-secret" || sameKey != "api-secret" {
+		t.Fatalf("same-origin redirect dropped headers: auth=%q key=%q", sameAuth, sameKey)
+	}
+
+	// https -> http downgrade blocked when credentials/custom headers exist
+	httpTarget := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Fatal("downgraded http target must never be reached")
+	}))
+	defer httpTarget.Close()
+	tlsOrigin := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, httpTarget.URL+"/api/v1/sources", http.StatusFound)
+	}))
+	defer tlsOrigin.Close()
+
+	downgradeCli, _ := client.New(
+		tlsOrigin.URL,
+		client.WithHTTPClient(&http.Client{Transport: tlsOrigin.Client().Transport}),
+		client.WithBearerToken("top-secret"),
+	)
+	if _, err := downgradeCli.ListSources(ctx); err == nil || !strings.Contains(err.Error(), "https to http") {
+		t.Fatalf("expected https->http downgrade error, got %v", err)
+	}
+
+	// 5. SearchStream error frame maps status codes (rate_limited -> 429, timeout -> 504).
+	errStreamClient, _ := client.New("http://example.com", client.WithHTTPClient(&http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			rec := httptest.NewRecorder()
+			nw := ndjson.NewWriter(rec)
+			_ = nw.WriteStart("q", 1, 10)
+			_ = nw.WriteError(protocol.ProblemCodeRateLimited, "too fast")
+			res := rec.Result()
+			return res, nil
+		}),
+	}))
+	_, err = errStreamClient.SearchStream(ctx, protocol.SearchBooksQuery{Q: "q"}, nil)
+	var streamProb protocol.Problem
+	if !errors.As(err, &streamProb) || streamProb.Status != http.StatusTooManyRequests || !streamProb.Retryable {
+		t.Fatalf("expected 429 retryable Problem from SearchStream error frame, got %#v", err)
 	}
 }

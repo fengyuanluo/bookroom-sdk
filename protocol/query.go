@@ -183,18 +183,23 @@ func (q SearchBooksQuery) Encode() url.Values {
 
 // ExploreBooksQuery represents parsed query parameters for GET /api/v1/explore/books.
 type ExploreBooksQuery struct {
-	SourceID string
-	KindID   string
-	URL      string
-	Q        string
-	Page     int
-	Cursor   string
-	Limit    int
-	Format   BookFormat
-	WorkType WorkType
-	Tag      string
-	Filters  map[string]string
-	Values   map[string]string
+	SourceID  string
+	KindID    string
+	URL       string
+	Q         string
+	Page      int
+	Cursor    string
+	Limit     int
+	Format    BookFormat
+	WorkType  WorkType
+	Shelf     *string
+	Recursive *bool
+	Tag       string
+	Status    string
+	Sort      string
+	Order     string
+	Filters   map[string]string
+	Values    map[string]string
 }
 
 // ParseExploreBooksQuery parses and validates GET /api/v1/explore/books query parameters.
@@ -255,7 +260,42 @@ func ParseExploreBooksQuery(values url.Values) (ExploreBooksQuery, error) {
 		}
 		q.WorkType = WorkType(rawWT)
 	}
+	if values.Has("shelf") {
+		s := values.Get("shelf")
+		q.Shelf = &s
+	}
+	if rawRec := strings.TrimSpace(values.Get("recursive")); rawRec != "" {
+		b, err := strconv.ParseBool(rawRec)
+		if err != nil {
+			return ExploreBooksQuery{}, validationProblem("invalid recursive parameter", FieldError{
+				Field:   "recursive",
+				Message: "must be a boolean",
+			})
+		}
+		q.Recursive = &b
+	}
 	q.Tag = values.Get("tag")
+	if rawStatus := strings.TrimSpace(values.Get("status")); rawStatus != "" {
+		if !IsValidReadingStatus(rawStatus) {
+			return ExploreBooksQuery{}, validationProblem("invalid status filter", FieldError{
+				Field:   "status",
+				Message: "must be one of unread, reading, finished, abandoned",
+			})
+		}
+		q.Status = rawStatus
+	}
+	if rawSort := strings.TrimSpace(values.Get("sort")); rawSort != "" {
+		q.Sort = rawSort
+	}
+	if rawOrder := strings.TrimSpace(values.Get("order")); rawOrder != "" {
+		if rawOrder != "asc" && rawOrder != "desc" {
+			return ExploreBooksQuery{}, validationProblem("invalid order parameter", FieldError{
+				Field:   "order",
+				Message: "must be asc or desc",
+			})
+		}
+		q.Order = rawOrder
+	}
 
 	for key, vals := range values {
 		if len(vals) == 0 {
@@ -307,8 +347,23 @@ func (q ExploreBooksQuery) Encode() url.Values {
 	if q.WorkType != "" {
 		v.Set("workType", string(q.WorkType))
 	}
+	if q.Shelf != nil {
+		v.Set("shelf", *q.Shelf)
+	}
+	if q.Recursive != nil {
+		v.Set("recursive", strconv.FormatBool(*q.Recursive))
+	}
 	if q.Tag != "" {
 		v.Set("tag", q.Tag)
+	}
+	if q.Status != "" {
+		v.Set("status", q.Status)
+	}
+	if q.Sort != "" {
+		v.Set("sort", q.Sort)
+	}
+	if q.Order != "" {
+		v.Set("order", q.Order)
 	}
 	if len(q.Filters) > 0 {
 		keys := make([]string, 0, len(q.Filters))

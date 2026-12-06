@@ -1,6 +1,9 @@
 package explore_test
 
 import (
+	"encoding/base64"
+	"fmt"
+	"math"
 	"regexp"
 	"testing"
 
@@ -225,5 +228,169 @@ func TestApplyPageTemplateAndCursor(t *testing.T) {
 	}
 	if _, _, ok := explore.DecodePageCursor("not-valid-base64!"); ok {
 		t.Fatal("expected invalid cursor to return ok=false")
+	}
+}
+
+func TestParseKindsLenientCommentsQuotesUnquotedKeysAndCoercion(t *testing.T) {
+	raw := `
+	// leading line comment
+	/* leading
+	   block comment */
+	[
+	  {
+	    title: '榜单\'一\'', // inline comment with "quotes"
+	    url: "https://example.com/a//b/*not-comment*/?p={{page}}",
+	    action: 'var x = {a: 1, b: "keep"};',
+	    default: 1,
+	    chars: [1, null, 2, true],
+	    style: {
+	      layout_flexGrow: "0.5",
+	      layout_flexShrink: "",
+	      layout_flexBasisPercent: "0.25",
+	      layout_wrapBefore: "true",
+	      span: "3",
+	    },
+	  },
+	  {
+	    'title': "bool\"num\"",
+	    type: "toggle",
+	    default: false,
+	    style: {
+	      layout_wrapBefore: 1,
+	      layout_flexShrink: 0,
+	    },
+	  },
+	]`
+	kinds, err := explore.ParseKinds(raw)
+	if err != nil {
+		t.Fatalf("ParseKinds lenient JSON failed: %v", err)
+	}
+	if len(kinds) != 2 {
+		t.Fatalf("len(kinds) = %d, want 2", len(kinds))
+	}
+	if kinds[0].Title != "榜单'一'" {
+		t.Fatalf("kinds[0].Title = %q", kinds[0].Title)
+	}
+	if kinds[0].URL != "https://example.com/a//b/*not-comment*/?p={{page}}" {
+		t.Fatalf("URL corrupted: %q", kinds[0].URL)
+	}
+	if kinds[0].Action != `var x = {a: 1, b: "keep"};` {
+		t.Fatalf("Action corrupted: %q", kinds[0].Action)
+	}
+	if kinds[0].Default != "1" {
+		t.Fatalf("kinds[0].Default = %q, want \"1\"", kinds[0].Default)
+	}
+	if len(kinds[0].Chars) != 3 || kinds[0].Chars[0] != "1" || kinds[0].Chars[1] != "2" || kinds[0].Chars[2] != "true" {
+		t.Fatalf("kinds[0].Chars = %#v", kinds[0].Chars)
+	}
+	if kinds[0].Style == nil ||
+		kinds[0].Style.LayoutFlexGrow != 0.5 ||
+		kinds[0].Style.LayoutFlexShrink != 1 ||
+		kinds[0].Style.LayoutFlexBasisPercent != 0.25 ||
+		!kinds[0].Style.LayoutWrapBefore ||
+		kinds[0].Style.Span != 3 {
+		t.Fatalf("unexpected coerced style: %+v", kinds[0].Style)
+	}
+	if kinds[1].Title != `bool"num"` || kinds[1].Default != "false" || kinds[1].Style == nil || !kinds[1].Style.LayoutWrapBefore || kinds[1].Style.LayoutFlexShrink != 0 {
+		t.Fatalf("unexpected kinds[1]: %+v", kinds[1])
+	}
+
+	// Legacy title::url containing "//" inside URL must not be mangled by comment stripping.
+	legacy, err := explore.ParseKinds("玄幻::https://example.com/list/{{page}}&&奇幻::https://example.com/q")
+	if err != nil || len(legacy) != 2 || legacy[0].URL != "https://example.com/list/{{page}}" {
+		t.Fatalf("legacy ParseKinds with URL // failed: %+v err=%v", legacy, err)
+	}
+}
+
+func TestApplyPageTemplateClampingXMLAndCursorBounds(t *testing.T) {
+	// <,_{{page}}.html> clamps to last option when page > len(opts) because last option has {{page}}.
+	for _, tc := range []struct {
+		page int
+		want string
+	}{
+		{1, "https://ex.com/rank"},
+		{2, "https://ex.com/rank_2.html"},
+		{3, "https://ex.com/rank_3.html"},
+		{4, "https://ex.com/rank_4.html"},
+	} {
+		u, paged, exhausted := explore.ApplyPageTemplate("https://ex.com/rank<,_{{page}}.html>", tc.page, "")
+		if !paged || exhausted || u != tc.want {
+			t.Fatalf("<,_{{page}}.html> page %d = (%q, %v, %v), want (%q, true, false)", tc.page, u, paged, exhausted, tc.want)
+		}
+	}
+	for _, tc := range []struct {
+		page int
+		want string
+	}{
+		{1, "https://ex.com/index.html"},
+		{2, "https://ex.com/index_2.html"},
+		{3, "https://ex.com/index_3.html"},
+		{4, "https://ex.com/index_4.html"},
+	} {
+		u, paged, exhausted := explore.ApplyPageTemplate("https://ex.com/index<,_{{page}}>.html", tc.page, "")
+		if !paged || exhausted || u != tc.want {
+			t.Fatalf("index<,_{{page}}>.html page %d = (%q, %v, %v), want (%q, true, false)", tc.page, u, paged, exhausted, tc.want)
+		}
+	}
+
+	// <index.html,list_{{page}}.html> also continues past page 2.
+	for _, tc := range []struct {
+		page int
+		want string
+	}{
+		{1, "https://ex.com/index.html"},
+		{2, "https://ex.com/list_2.html"},
+		{3, "https://ex.com/list_3.html"},
+	} {
+		u, paged, exhausted := explore.ApplyPageTemplate("https://ex.com/<index.html,list_{{page}}.html>", tc.page, "")
+		if !paged || exhausted || u != tc.want {
+			t.Fatalf("<index,list_{{page}}> page %d = (%q, %v, %v), want (%q, true, false)", tc.page, u, paged, exhausted, tc.want)
+		}
+	}
+
+	// <a,b>?p={{page}} clamps <a,b> when URL has {{page}} outside tag.
+	u, paged, exhausted := explore.ApplyPageTemplate("https://ex.com/<a,b>?p={{page}}", 3, "")
+	if !paged || exhausted || u != "https://ex.com/b?p=3" {
+		t.Fatalf("<a,b>?p={{page}} page 3 = (%q, %v, %v)", u, paged, exhausted)
+	}
+
+	// XML/HTML tags in POST bodies must not be treated as page-list tokens.
+	xmlPOST := `https://ex.com/api,{"method":"POST","body":"<req><p>{{page}}</p><br/></req>"}`
+	for p := 1; p <= 3; p++ {
+		got, paged, exhausted := explore.ApplyPageTemplate(xmlPOST, p, "")
+		want := fmt.Sprintf(`https://ex.com/api,{"method":"POST","body":"<req><p>%d</p><br/></req>"}`, p)
+		if !paged || exhausted || got != want {
+			t.Fatalf("xmlPOST page %d = (%q, %v, %v), want (%q, true, false)", p, got, paged, exhausted, want)
+		}
+	}
+
+	// HTML tag with comma inside attribute + comment must also remain untouched.
+	attrHTML := `<div class="a,b"><!-- x,y -->{{page}}</div>`
+	gotAttr, paged, exhausted := explore.ApplyPageTemplate(attrHTML, 2, "")
+	if !paged || exhausted || gotAttr != `<div class="a,b"><!-- x,y -->2</div>` {
+		t.Fatalf("attrHTML page 2 = (%q, %v, %v)", gotAttr, paged, exhausted)
+	}
+
+	// Static XML without {{page}} still exhausts on page 2 when pageParam == "".
+	_, paged, exhausted = explore.ApplyPageTemplate(`<req><p>1</p></req>`, 2, "")
+	if paged || !exhausted {
+		t.Fatalf("expected static XML page 2 without pageParam to exhaust, got (%v, %v)", paged, exhausted)
+	}
+
+	// DecodePageCursor rejects negative, zero, > 100000, and math.MaxInt payloads.
+	for _, badPayload := range []string{
+		`{"p":0}`,
+		`{"p":-5}`,
+		`{"p":100001}`,
+		fmt.Sprintf(`{"p":%d}`, math.MaxInt),
+	} {
+		tok := base64.RawURLEncoding.EncodeToString([]byte(badPayload))
+		if p, _, ok := explore.DecodePageCursor(tok); ok {
+			t.Fatalf("expected DecodePageCursor(%s) to fail, got page=%d", badPayload, p)
+		}
+	}
+	maxValid := explore.EncodePageCursor(100000, "ok")
+	if p, fp, ok := explore.DecodePageCursor(maxValid); !ok || p != 100000 || fp != "ok" {
+		t.Fatalf("expected page 100000 cursor to succeed, got (%d, %q, %v)", p, fp, ok)
 	}
 }

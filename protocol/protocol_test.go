@@ -140,12 +140,42 @@ func TestBookAndStreamFrameJSONContract(t *testing.T) {
 	for _, key := range []string{
 		"hash", "title", "authors", "format", "size", "hasCover",
 		"isbn", "description", "publisher", "published", "language",
-		"series", "seriesIndex", "tags", "workType", "addedAt", "updatedAt",
+		"series", "seriesIndex", "tags", "workType", "lockedFields", "addedAt", "updatedAt", "state",
 		"sourceId", "sourceName", "tier", "cached", "alternates", "score",
 		"chapterCount", "latestChapter", "wordCount",
 	} {
 		if _, ok := m[key]; !ok {
 			t.Fatalf("missing expected Book JSON key %q in %s", key, string(raw))
+		}
+	}
+
+	// Minimal zero-valued Book still serializes required OpenAPI fields without nulls.
+	minRaw, err := json.Marshal(protocol.Book{
+		Hash:     "a_0000000000000001",
+		Title:    "MinBook",
+		Format:   protocol.BookFormatTXT,
+		WorkType: protocol.WorkTypeUnknown,
+		FilePath: "/api/v1/books/a_0000000000000001/file?format=txt&dl=1",
+	})
+	if err != nil {
+		t.Fatalf("Marshal minimal Book failed: %v", err)
+	}
+	var minMap map[string]any
+	if err := json.Unmarshal(minRaw, &minMap); err != nil {
+		t.Fatalf("Unmarshal minimal Book failed: %v", err)
+	}
+	for _, arrKey := range []string{"authors", "tags", "lockedFields"} {
+		arr, ok := minMap[arrKey].([]any)
+		if !ok || len(arr) != 0 {
+			t.Fatalf("expected %s to serialize as [], got %#v in %s", arrKey, minMap[arrKey], string(minRaw))
+		}
+	}
+	if st, ok := minMap["state"].(map[string]any); !ok || len(st) != 0 {
+		t.Fatalf("expected state to serialize as {}, got %#v in %s", minMap["state"], string(minRaw))
+	}
+	for _, tsKey := range []string{"addedAt", "updatedAt"} {
+		if s, ok := minMap[tsKey].(string); !ok || s == "" {
+			t.Fatalf("expected %s timestamp string, got %#v", tsKey, minMap[tsKey])
 		}
 	}
 
@@ -263,27 +293,52 @@ func TestSearchAndExploreQueryRoundTrip(t *testing.T) {
 		}
 	}
 
+	recFalse := false
 	eq := protocol.ExploreBooksQuery{
-		SourceID: "src_1",
-		KindID:   "ek_1234",
-		URL:      "https://example.com/list",
-		Q:        "玄幻",
-		Page:     2,
-		Cursor:   "cur_2",
-		Limit:    30,
-		Format:   protocol.BookFormatTXT,
-		WorkType: protocol.WorkTypeWebnovel,
-		Tag:      "连载",
-		Filters:  map[string]string{"genre": "xianxia", "status": "done"},
-		Values:   map[string]string{"sort": "hot"},
+		SourceID:  "src_1",
+		KindID:    "ek_1234",
+		URL:       "https://example.com/list",
+		Q:         "玄幻",
+		Page:      2,
+		Cursor:    "cur_2",
+		Limit:     30,
+		Format:    protocol.BookFormatTXT,
+		WorkType:  protocol.WorkTypeWebnovel,
+		Shelf:     &shelf,
+		Recursive: &recFalse,
+		Tag:       "连载",
+		Status:    "reading",
+		Sort:      "relevance",
+		Order:     "asc",
+		Filters:   map[string]string{"genre": "xianxia", "status": "done"},
+		Values:    map[string]string{"sort": "hot"},
 	}
-	eParsed, err := protocol.ParseExploreBooksQuery(eq.Encode())
+	eEncoded := eq.Encode()
+	if !eEncoded.Has("shelf") || eEncoded.Get("shelf") != "" || eEncoded.Get("recursive") != "false" {
+		t.Fatalf("unexpected encoded shelf/recursive: %v", eEncoded)
+	}
+	eParsed, err := protocol.ParseExploreBooksQuery(eEncoded)
 	if err != nil {
 		t.Fatalf("ParseExploreBooksQuery error: %v", err)
 	}
 	if eParsed.SourceID != "src_1" || eParsed.KindID != "ek_1234" || eParsed.Page != 2 ||
+		eParsed.Shelf == nil || *eParsed.Shelf != "" ||
+		eParsed.Recursive == nil || *eParsed.Recursive != false ||
+		eParsed.Status != "reading" || eParsed.Sort != "relevance" || eParsed.Order != "asc" ||
 		eParsed.Filters["genre"] != "xianxia" || eParsed.Values["sort"] != "hot" {
 		t.Fatalf("parsed ExploreBooksQuery mismatch: %+v", eParsed)
+	}
+
+	// Recursive omitted stays nil; recursive=true round-trips as true.
+	recTrue := true
+	eqTrue := protocol.ExploreBooksQuery{SourceID: "library", Recursive: &recTrue}
+	eTrueParsed, err := protocol.ParseExploreBooksQuery(eqTrue.Encode())
+	if err != nil || eTrueParsed.Recursive == nil || !*eTrueParsed.Recursive {
+		t.Fatalf("expected recursive=true round-trip, got %+v, err=%v", eTrueParsed, err)
+	}
+	eOmitted, err := protocol.ParseExploreBooksQuery(url.Values{"sourceId": {"library"}})
+	if err != nil || eOmitted.Shelf != nil || eOmitted.Recursive != nil {
+		t.Fatalf("expected omitted shelf/recursive to remain nil, got %+v, err=%v", eOmitted, err)
 	}
 
 	for _, bad := range []url.Values{
@@ -291,9 +346,41 @@ func TestSearchAndExploreQueryRoundTrip(t *testing.T) {
 		{"limit": {"999"}},
 		{"format": {"INVALID"}},
 		{"workType": {"INVALID"}},
+		{"recursive": {"notbool"}},
+		{"status": {"paused"}},
+		{"order": {"random"}},
 	} {
 		if _, err := protocol.ParseExploreBooksQuery(bad); err == nil {
 			t.Fatalf("expected explore query error for %v", bad)
+		}
+	}
+}
+
+func TestProblemStatusForCode(t *testing.T) {
+	cases := []struct {
+		code      string
+		wantCode  int
+		wantRetry bool
+	}{
+		{protocol.ProblemCodeBadRequest, http.StatusBadRequest, false},
+		{protocol.ProblemCodeValidationFailed, http.StatusBadRequest, false},
+		{protocol.ProblemCodeUnauthorized, http.StatusUnauthorized, false},
+		{protocol.ProblemCodeForbidden, http.StatusForbidden, false},
+		{protocol.ProblemCodeNotFound, http.StatusNotFound, false},
+		{protocol.ProblemCodeConflict, http.StatusConflict, false},
+		{protocol.ProblemCodeTooLarge, http.StatusRequestEntityTooLarge, false},
+		{protocol.ProblemCodeUnsupportedMedia, http.StatusUnsupportedMediaType, false},
+		{protocol.ProblemCodeChallengeRequired, http.StatusUnprocessableEntity, false},
+		{protocol.ProblemCodeSSRFBlocked, http.StatusUnprocessableEntity, false},
+		{protocol.ProblemCodeRateLimited, http.StatusTooManyRequests, true},
+		{protocol.ProblemCodeTimeout, http.StatusGatewayTimeout, true},
+		{protocol.ProblemCodeSourceNotReady, http.StatusServiceUnavailable, false},
+		{protocol.ProblemCodeUpstreamError, http.StatusBadGateway, true},
+	}
+	for _, tc := range cases {
+		gotStatus, gotRetry := protocol.ProblemStatusForCode(tc.code)
+		if gotStatus != tc.wantCode || gotRetry != tc.wantRetry {
+			t.Fatalf("ProblemStatusForCode(%q) = (%d, %v), want (%d, %v)", tc.code, gotStatus, gotRetry, tc.wantCode, tc.wantRetry)
 		}
 	}
 }

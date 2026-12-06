@@ -1,8 +1,10 @@
 package provider_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -479,5 +481,337 @@ func TestProviderProblemMappingAndStreamFileErrors(t *testing.T) {
 	badAct.Body.Close()
 	if badAct.StatusCode != http.StatusBadRequest {
 		t.Fatalf("expected 400 for malformed action JSON, got %d", badAct.StatusCode)
+	}
+}
+
+type refreshSpyProvider struct {
+	gotRefresh []bool
+	books      []protocol.Book
+	rawCover   provider.CoverAsset
+}
+
+func (p *refreshSpyProvider) GetExploreCatalog(context.Context) (protocol.ExploreCatalogResponse, error) {
+	return protocol.ExploreCatalogResponse{
+		Mode: protocol.ExploreModeHybrid,
+		Filters: []protocol.ExploreFilterGroup{
+			{Key: "tag", Label: "Tag", Options: nil},
+		},
+	}, nil
+}
+
+func (p *refreshSpyProvider) GetExploreKinds(_ context.Context, sourceID string) (protocol.ExploreKindsResponse, error) {
+	return p.GetExploreKindsWithRefresh(context.Background(), sourceID, false)
+}
+
+func (p *refreshSpyProvider) GetExploreKindsWithRefresh(_ context.Context, sourceID string, refresh bool) (protocol.ExploreKindsResponse, error) {
+	p.gotRefresh = append(p.gotRefresh, refresh)
+	return protocol.ExploreKindsResponse{SourceID: sourceID, SourceName: "Spy"}, nil
+}
+
+func (p *refreshSpyProvider) ExploreBooks(context.Context, protocol.ExploreBooksQuery) (protocol.BookPage, error) {
+	return protocol.BookPage{Items: nil, Total: 0}, nil
+}
+
+func (p *refreshSpyProvider) SearchBooks(context.Context, protocol.SearchBooksQuery) (protocol.BookPage, error) {
+	return protocol.BookPage{}, errors.New("postgres://admin:supersecret@10.0.0.5/bookroom")
+}
+
+func (p *refreshSpyProvider) GetBookDetail(context.Context, string) (protocol.Book, error) {
+	return protocol.Book{Hash: "a_nilfields1", Title: "NilFields", Format: protocol.BookFormatEPUB, WorkType: protocol.WorkTypePublished}, nil
+}
+
+func (p *refreshSpyProvider) GetBookCover(context.Context, string) (provider.CoverAsset, error) {
+	return p.rawCover, nil
+}
+
+func (p *refreshSpyProvider) RunExploreAction(_ context.Context, sourceID string, req protocol.ExploreActionRequest) (protocol.ExploreActionResponse, error) {
+	return protocol.ExploreActionResponse{SourceID: sourceID, Refreshed: true, Values: req.Values}, nil
+}
+
+func TestProviderHardeningAndRegressionFixes(t *testing.T) {
+	spy := &refreshSpyProvider{
+		rawCover: provider.CoverAsset{
+			Data:        []byte("imgdata"),
+			ContentType: "image/png",
+			ETag:        "cov-raw",
+		},
+	}
+
+	// 1. Fail-closed WithBearerToken("") and WithBearerToken("   ")
+	for _, blankTok := range []string{"", "   "} {
+		closedSrv := httptest.NewServer(provider.NewHandler(spy, provider.WithBearerToken(blankTok)))
+		resHealth, err := http.Get(closedSrv.URL + "/healthz")
+		if err != nil {
+			t.Fatalf("healthz: %v", err)
+		}
+		resHealth.Body.Close()
+		if resHealth.StatusCode != http.StatusOK {
+			t.Fatalf("healthz with blank bearer token got %d, want 200", resHealth.StatusCode)
+		}
+		req, _ := http.NewRequest(http.MethodGet, closedSrv.URL+"/api/v1/explore/catalog", nil)
+		req.Header.Set("Authorization", "Bearer ")
+		resAPI, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("api with blank bearer token: %v", err)
+		}
+		resAPI.Body.Close()
+		if resAPI.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("WithBearerToken(%q) must fail closed with 401, got %d", blankTok, resAPI.StatusCode)
+		}
+		closedSrv.Close()
+	}
+
+	// 2. Auth wrapper & 500 errorMapper sanitization
+	authLeakSrv := httptest.NewServer(provider.NewHandler(
+		spy,
+		provider.WithAuth(func(*http.Request) error { return errors.New("ldap://bind_pw=secret") }),
+		provider.WithErrorMapper(func(err error) protocol.Problem {
+			return protocol.Problem{Status: http.StatusInternalServerError, Detail: err.Error()}
+		}),
+	))
+	defer authLeakSrv.Close()
+	authRes, err := http.Get(authLeakSrv.URL + "/api/v1/explore/catalog")
+	if err != nil {
+		t.Fatalf("authLeak GET: %v", err)
+	}
+	var authProb protocol.Problem
+	_ = json.NewDecoder(authRes.Body).Decode(&authProb)
+	authRes.Body.Close()
+	if authRes.StatusCode != http.StatusUnauthorized || authProb.Detail != "unauthorized" || strings.Contains(authProb.Detail, "secret") {
+		t.Fatalf("expected sanitized 401 unauthorized, got %d %+v", authRes.StatusCode, authProb)
+	}
+
+	ts := httptest.NewServer(provider.NewHandler(spy, provider.WithDefaultCORS()))
+	defer ts.Close()
+	ctx := context.Background()
+	c, err := client.New(ts.URL)
+	if err != nil {
+		t.Fatalf("client.New: %v", err)
+	}
+
+	// 3. SDK-2: ExploreKindsRefresher receives refresh param and rejects invalid boolean
+	if _, err := c.GetExploreKinds(ctx, "src_1"); err != nil {
+		t.Fatalf("GetExploreKinds default: %v", err)
+	}
+	if _, err := c.GetExploreKinds(ctx, "src_1", client.WithRefresh(true)); err != nil {
+		t.Fatalf("GetExploreKinds refresh=true: %v", err)
+	}
+	if _, err := c.GetExploreKinds(ctx, "src_1", client.WithRefresh(false)); err != nil {
+		t.Fatalf("GetExploreKinds refresh=false: %v", err)
+	}
+	if len(spy.gotRefresh) != 3 || spy.gotRefresh[0] || !spy.gotRefresh[1] || spy.gotRefresh[2] {
+		t.Fatalf("unexpected refresh calls: %v", spy.gotRefresh)
+	}
+	badRefreshResp, err := http.Get(ts.URL + "/api/v1/explore/sources/src_1/kinds?refresh=notabool")
+	if err != nil {
+		t.Fatalf("GET bad refresh: %v", err)
+	}
+	badRefreshResp.Body.Close()
+	if badRefreshResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 on invalid refresh param, got %d", badRefreshResp.StatusCode)
+	}
+
+	// 4. SDK-3 & SDK-7: Nil slices normalized across ExploreFilterGroup.Options, BookPage.Items, Book
+	catResp, err := http.Get(ts.URL + "/api/v1/explore/catalog")
+	if err != nil {
+		t.Fatalf("GET catalog: %v", err)
+	}
+	catRaw, _ := io.ReadAll(catResp.Body)
+	catResp.Body.Close()
+	if strings.Contains(string(catRaw), `"options":null`) || !strings.Contains(string(catRaw), `"options":[]`) {
+		t.Fatalf("expected options:[] in catalog JSON, got %s", string(catRaw))
+	}
+	expResp, err := http.Get(ts.URL + "/api/v1/explore/books")
+	if err != nil {
+		t.Fatalf("GET explore books: %v", err)
+	}
+	expRaw, _ := io.ReadAll(expResp.Body)
+	expResp.Body.Close()
+	if strings.Contains(string(expRaw), `"items":null`) || !strings.Contains(string(expRaw), `"items":[]`) {
+		t.Fatalf("expected items:[] in BookPage JSON, got %s", string(expRaw))
+	}
+	detResp, err := http.Get(ts.URL + "/api/v1/books/a_nilfields1")
+	if err != nil {
+		t.Fatalf("GET detail: %v", err)
+	}
+	detRaw, _ := io.ReadAll(detResp.Body)
+	detResp.Body.Close()
+	for _, want := range []string{`"authors":[]`, `"tags":[]`, `"lockedFields":[]`, `"state":{}`} {
+		if !strings.Contains(string(detRaw), want) {
+			t.Fatalf("expected %s in Book detail JSON: %s", want, string(detRaw))
+		}
+	}
+
+	// 5. SDK-4: Sanitized 500 error in SearchBooks & sanitized JSON decode error in RunExploreAction
+	search500, err := http.Get(ts.URL + "/api/v1/books?q=test")
+	if err != nil {
+		t.Fatalf("GET 500 books: %v", err)
+	}
+	var prob500 protocol.Problem
+	_ = json.NewDecoder(search500.Body).Decode(&prob500)
+	search500.Body.Close()
+	if search500.StatusCode != http.StatusInternalServerError || prob500.Detail != "internal server error" || strings.Contains(prob500.Detail, "postgres") {
+		t.Fatalf("expected sanitized 500 Problem, got %d %+v", search500.StatusCode, prob500)
+	}
+
+	badTypeAct, err := http.Post(ts.URL+"/api/v1/explore/sources/src_1/action", "application/json", strings.NewReader(`{"values":123}`))
+	if err != nil {
+		t.Fatalf("POST wrong JSON type: %v", err)
+	}
+	var badTypeProb protocol.Problem
+	_ = json.NewDecoder(badTypeAct.Body).Decode(&badTypeProb)
+	badTypeAct.Body.Close()
+	if badTypeAct.StatusCode != http.StatusBadRequest || strings.Contains(badTypeProb.Detail, "ExploreActionRequest") || strings.Contains(badTypeProb.Detail, "json:") {
+		t.Fatalf("expected sanitized JSON decode error, got %d %+v", badTypeAct.StatusCode, badTypeProb)
+	}
+
+	// 6. SDK-9: handleRunExploreAction hardening (empty body, 415, +json, trailing garbage, 413, Values bounds)
+	emptyAct, err := http.Post(ts.URL+"/api/v1/explore/sources/src_1/action", "", strings.NewReader("   "))
+	if err != nil {
+		t.Fatalf("POST empty action: %v", err)
+	}
+	emptyAct.Body.Close()
+	if emptyAct.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on empty optional action body, got %d", emptyAct.StatusCode)
+	}
+
+	wrongCT, err := http.Post(ts.URL+"/api/v1/explore/sources/src_1/action", "text/plain", strings.NewReader(`{"kindId":"all"}`))
+	if err != nil {
+		t.Fatalf("POST text/plain action: %v", err)
+	}
+	wrongCT.Body.Close()
+	if wrongCT.StatusCode != http.StatusUnsupportedMediaType {
+		t.Fatalf("expected 415 for text/plain action, got %d", wrongCT.StatusCode)
+	}
+
+	plusJSON, err := http.Post(ts.URL+"/api/v1/explore/sources/src_1/action", "application/merge-patch+json; charset=utf-8", strings.NewReader(`{"kindId":"all"}`))
+	if err != nil {
+		t.Fatalf("POST +json action: %v", err)
+	}
+	plusJSON.Body.Close()
+	if plusJSON.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 for +json Content-Type, got %d", plusJSON.StatusCode)
+	}
+
+	for _, trailing := range []string{`{"kindId":"all"} {"extra":1}`, `{"kindId":"all"} garbage`} {
+		trResp, err := http.Post(ts.URL+"/api/v1/explore/sources/src_1/action", "application/json", strings.NewReader(trailing))
+		if err != nil {
+			t.Fatalf("POST trailing JSON: %v", err)
+		}
+		trResp.Body.Close()
+		if trResp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("expected 400 on trailing JSON %q, got %d", trailing, trResp.StatusCode)
+		}
+	}
+
+	tooBigBody := `{"value":"` + strings.Repeat("a", (1<<20)+16) + `"}`
+	bigResp, err := http.Post(ts.URL+"/api/v1/explore/sources/src_1/action", "application/json", strings.NewReader(tooBigBody))
+	if err != nil {
+		t.Fatalf("POST >1MiB body: %v", err)
+	}
+	var bigProb protocol.Problem
+	_ = json.NewDecoder(bigResp.Body).Decode(&bigProb)
+	bigResp.Body.Close()
+	if bigResp.StatusCode != http.StatusRequestEntityTooLarge || bigProb.Code != protocol.ProblemCodeTooLarge {
+		t.Fatalf("expected 413 too_large, got %d %+v", bigResp.StatusCode, bigProb)
+	}
+
+	manyVals := make(map[string]string, 129)
+	for i := 0; i < 129; i++ {
+		manyVals[fmt.Sprintf("k%d", i)] = "v"
+	}
+	manyPayload, _ := json.Marshal(protocol.ExploreActionRequest{Values: manyVals})
+	manyResp, err := http.Post(ts.URL+"/api/v1/explore/sources/src_1/action", "application/json", bytes.NewReader(manyPayload))
+	if err != nil {
+		t.Fatalf("POST >128 values: %v", err)
+	}
+	manyResp.Body.Close()
+	if manyResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 when Values > 128 entries, got %d", manyResp.StatusCode)
+	}
+
+	bigValPayload, _ := json.Marshal(protocol.ExploreActionRequest{Values: map[string]string{"k": strings.Repeat("v", 16*1024+1)}})
+	bigValResp, err := http.Post(ts.URL+"/api/v1/explore/sources/src_1/action", "application/json", bytes.NewReader(bigValPayload))
+	if err != nil {
+		t.Fatalf("POST >16KiB value: %v", err)
+	}
+	bigValResp.Body.Close()
+	if bigValResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 when Values entry > 16KiB, got %d", bigValResp.StatusCode)
+	}
+
+	// 7. SDK-11: CORS Retry-After, ETag quoting/weak matching, validPathParam control/whitespace rejection
+	if expose := catResp.Header.Get("Access-Control-Expose-Headers"); !strings.Contains(expose, "Retry-After") {
+		t.Fatalf("expected Retry-After in Access-Control-Expose-Headers, got %q", expose)
+	}
+
+	covRes, err := http.Get(ts.URL + "/api/v1/books/a_nilfields1/cover")
+	if err != nil {
+		t.Fatalf("GET cover: %v", err)
+	}
+	covRes.Body.Close()
+	if gotETag := covRes.Header.Get("ETag"); gotETag != `"cov-raw"` {
+		t.Fatalf("expected quoted ETag \"cov-raw\", got %q", gotETag)
+	}
+	for _, inm := range []string{`*`, `W/"cov-raw"`, `"other", "cov-raw"`} {
+		req, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/v1/books/a_nilfields1/cover", nil)
+		req.Header.Set("If-None-Match", inm)
+		r304, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("GET cover INM %q: %v", inm, err)
+		}
+		r304.Body.Close()
+		if r304.StatusCode != http.StatusNotModified {
+			t.Fatalf("expected 304 for If-None-Match %q, got %d", inm, r304.StatusCode)
+		}
+	}
+
+	for _, badID := range []string{"%20lead", "trail%20", "%2e%2e", "a%5cb", "a%00b", "a%0ab"} {
+		badIDRes, err := http.Get(ts.URL + "/api/v1/books/" + badID)
+		if err != nil {
+			t.Fatalf("GET badID %q: %v", badID, err)
+		}
+		badIDRes.Body.Close()
+		if badIDRes.StatusCode != http.StatusBadRequest {
+			t.Fatalf("expected 400 for invalid path id %q, got %d", badID, badIDRes.StatusCode)
+		}
+	}
+}
+
+type streamErrorCodeProvider struct {
+	code string
+}
+
+func (s streamErrorCodeProvider) SearchBooksStream(_ context.Context, q protocol.SearchBooksQuery, w *ndjson.Writer) error {
+	_ = w.WriteStart(q.Q, 1, 10)
+	return w.WriteError(s.code, "stream error detail")
+}
+
+func TestStreamFallbackErrorStatusMapping(t *testing.T) {
+	cases := []struct {
+		code       string
+		wantStatus int
+	}{
+		{protocol.ProblemCodeRateLimited, http.StatusTooManyRequests},
+		{protocol.ProblemCodeTimeout, http.StatusGatewayTimeout},
+		{protocol.ProblemCodeValidationFailed, http.StatusBadRequest},
+		{protocol.ProblemCodeNotFound, http.StatusNotFound},
+		{protocol.ProblemCodeChallengeRequired, http.StatusUnprocessableEntity},
+		{protocol.ProblemCodeSourceNotReady, http.StatusServiceUnavailable},
+	}
+	for _, tc := range cases {
+		ts := httptest.NewServer(provider.NewHandler(streamErrorCodeProvider{code: tc.code}))
+		resp, err := http.Get(ts.URL + "/api/v1/books?q=x")
+		if err != nil {
+			ts.Close()
+			t.Fatalf("GET stream fallback %s: %v", tc.code, err)
+		}
+		var prob protocol.Problem
+		_ = json.NewDecoder(resp.Body).Decode(&prob)
+		resp.Body.Close()
+		ts.Close()
+		if resp.StatusCode != tc.wantStatus || prob.Code != tc.code {
+			t.Fatalf("code=%s -> status=%d (%+v), want %d", tc.code, resp.StatusCode, prob, tc.wantStatus)
+		}
 	}
 }
