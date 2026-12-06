@@ -815,3 +815,143 @@ func TestStreamFallbackErrorStatusMapping(t *testing.T) {
 		}
 	}
 }
+
+type precisionRankingProvider struct {
+	books []protocol.Book
+	gotQ  []protocol.SearchBooksQuery
+}
+
+func (p *precisionRankingProvider) SearchBooks(_ context.Context, q protocol.SearchBooksQuery) (protocol.BookPage, error) {
+	p.gotQ = append(p.gotQ, q)
+	ranked := provider.RankBooks(q, p.books)
+	return protocol.BookPage{Items: ranked, Total: len(ranked)}, nil
+}
+
+func TestProviderPrecisionHelpersAndQueryRoundTrip(t *testing.T) {
+	cached := true
+	impl := &precisionRankingProvider{
+		books: []protocol.Book{
+			{
+				Hash:          "a_zero",
+				Title:         "完全无关",
+				Authors:       []string{"旁人"},
+				Format:        protocol.BookFormatEPUB,
+				WorkType:      protocol.WorkTypePublished,
+				UniqueSources: 5,
+			},
+			{
+				Hash:          "a_desc",
+				Title:         "科幻导读杂志",
+				Description:   "推荐阅读三体",
+				Format:        protocol.BookFormatEPUB,
+				WorkType:      protocol.WorkTypePublished,
+				UniqueSources: 4,
+			},
+			{
+				Hash:          "a_fanfic",
+				Title:         "三体同人",
+				Authors:       []string{"同人作者"},
+				Format:        protocol.BookFormatTXT,
+				WorkType:      protocol.WorkTypeWebnovel,
+				Tier:          protocol.TierCached,
+				Cached:        &cached,
+				HasCover:      true,
+				UniqueSources: 8,
+			},
+			{
+				Hash:          "a_vol2",
+				Title:         "三体 第2部",
+				Authors:       []string{"刘慈欣"},
+				Format:        protocol.BookFormatEPUB,
+				WorkType:      protocol.WorkTypePublished,
+				Tier:          protocol.TierOnline,
+				UniqueSources: 1,
+			},
+			{
+				Hash:          "a_canon",
+				Title:         "《三体》",
+				Authors:       []string{"刘慈欣"},
+				Format:        protocol.BookFormatEPUB,
+				WorkType:      protocol.WorkTypePublished,
+				Tier:          protocol.TierOnline,
+				UniqueSources: 2,
+			},
+		},
+	}
+
+	ts := httptest.NewServer(provider.NewHandler(impl))
+	defer ts.Close()
+
+	// Health reports 0.3.0 default version.
+	hResp, err := http.Get(ts.URL + "/healthz")
+	if err != nil {
+		t.Fatalf("GET healthz: %v", err)
+	}
+	var hBody map[string]string
+	_ = json.NewDecoder(hResp.Body).Decode(&hBody)
+	hResp.Body.Close()
+	if hBody["version"] != "0.3.0" {
+		t.Fatalf("healthz version = %q, want 0.3.0", hBody["version"])
+	}
+
+	c, err := client.New(ts.URL)
+	if err != nil {
+		t.Fatalf("client.New: %v", err)
+	}
+	ctx := context.Background()
+
+	// 1. Default (omitted precision) defaults to precision=true: drops desc-only and zero-match,
+	// ranks canonical exact -> canonical vol -> demoted fanfic, and sets MatchTier/Score.
+	pagePrec, err := c.Search(ctx, protocol.SearchBooksQuery{Q: "三体"})
+	if err != nil {
+		t.Fatalf("Search default precision: %v", err)
+	}
+	if len(impl.gotQ) != 1 || impl.gotQ[0].Precision != nil || !impl.gotQ[0].IsPrecisionEnabled() {
+		t.Fatalf("expected Precision==nil and IsPrecisionEnabled()==true, got %+v", impl.gotQ)
+	}
+	if len(pagePrec.Items) != 3 {
+		t.Fatalf("expected 3 precision items, got %d (%+v)", len(pagePrec.Items), pagePrec.Items)
+	}
+	if pagePrec.Items[0].Hash != "a_canon" || pagePrec.Items[1].Hash != "a_vol2" || pagePrec.Items[2].Hash != "a_fanfic" {
+		t.Fatalf("unexpected precision rank order: %v, %v, %v", pagePrec.Items[0].Hash, pagePrec.Items[1].Hash, pagePrec.Items[2].Hash)
+	}
+	if pagePrec.Items[0].MatchTier != 4 || pagePrec.Items[0].Score == nil || pagePrec.Items[0].UniqueSources != 2 {
+		t.Fatalf("expected populated MatchTier=4, Score, UniqueSources=2 on item 0, got %+v", pagePrec.Items[0])
+	}
+
+	// 2. precision=false disables precision filter, retaining desc-only & zero-match tail items.
+	pageAll, err := c.Search(ctx, (protocol.SearchBooksQuery{Q: "三体"}).WithPrecision(false))
+	if err != nil {
+		t.Fatalf("Search precision=false: %v", err)
+	}
+	if len(impl.gotQ) != 2 || impl.gotQ[1].Precision == nil || *impl.gotQ[1].Precision || impl.gotQ[1].IsPrecisionEnabled() {
+		t.Fatalf("expected Precision==false on req 2, got %+v", impl.gotQ)
+	}
+	if len(pageAll.Items) != 5 {
+		t.Fatalf("expected all 5 items when precision=false, got %d", len(pageAll.Items))
+	}
+	if pageAll.Items[3].Hash != "a_desc" || pageAll.Items[4].Hash != "a_zero" {
+		t.Fatalf("expected desc-only then zero-match at tail, got %v, %v", pageAll.Items[3].Hash, pageAll.Items[4].Hash)
+	}
+
+	// 3. FilterPrecisionBooks helper keeps only Bucket >= BucketContains when enabled.
+	qOn := protocol.SearchBooksQuery{Q: "三体"}
+	if got := provider.FilterPrecisionBooks(qOn, impl.books); len(got) != 3 {
+		t.Fatalf("FilterPrecisionBooks enabled len = %d, want 3", len(got))
+	}
+	if got := provider.FilterPrecisionBooks(qOn.WithPrecision(false), impl.books); len(got) != 5 {
+		t.Fatalf("FilterPrecisionBooks disabled len = %d, want 5", len(got))
+	}
+
+	// 4. Invalid precision query parameter returns 400 Problem JSON.
+	badResp, err := http.Get(ts.URL + "/api/v1/books?q=test&precision=bogus")
+	if err != nil {
+		t.Fatalf("GET invalid precision: %v", err)
+	}
+	var badProb protocol.Problem
+	_ = json.NewDecoder(badResp.Body).Decode(&badProb)
+	badResp.Body.Close()
+	if badResp.StatusCode != http.StatusBadRequest || badProb.Code != protocol.ProblemCodeValidationFailed {
+		t.Fatalf("expected 400 validation_failed for invalid precision, got %d %+v", badResp.StatusCode, badProb)
+	}
+}

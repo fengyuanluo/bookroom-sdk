@@ -127,6 +127,8 @@ func TestBookAndStreamFrameJSONContract(t *testing.T) {
 				Quality:       "精校版",
 			},
 		},
+		UniqueSources: 3,
+		MatchTier:     4,
 	}
 
 	raw, err := json.Marshal(b)
@@ -142,7 +144,7 @@ func TestBookAndStreamFrameJSONContract(t *testing.T) {
 		"isbn", "description", "publisher", "published", "language",
 		"series", "seriesIndex", "tags", "workType", "lockedFields", "addedAt", "updatedAt", "state",
 		"sourceId", "sourceName", "tier", "cached", "alternates", "score",
-		"chapterCount", "latestChapter", "wordCount",
+		"chapterCount", "latestChapter", "wordCount", "uniqueSources", "matchTier",
 	} {
 		if _, ok := m[key]; !ok {
 			t.Fatalf("missing expected Book JSON key %q in %s", key, string(raw))
@@ -178,12 +180,18 @@ func TestBookAndStreamFrameJSONContract(t *testing.T) {
 			t.Fatalf("expected %s timestamp string, got %#v", tsKey, minMap[tsKey])
 		}
 	}
+	for _, omittedKey := range []string{"uniqueSources", "matchTier"} {
+		if _, ok := minMap[omittedKey]; ok {
+			t.Fatalf("expected unset %s to be omitted from minimal Book JSON, got %s", omittedKey, string(minRaw))
+		}
+	}
 
 	var roundTrip protocol.Book
 	if err := json.Unmarshal(raw, &roundTrip); err != nil {
 		t.Fatalf("Unmarshal Book failed: %v", err)
 	}
-	if roundTrip.Hash != b.Hash || roundTrip.Title != b.Title || len(roundTrip.Alternates) != 1 {
+	if roundTrip.Hash != b.Hash || roundTrip.Title != b.Title || len(roundTrip.Alternates) != 1 ||
+		roundTrip.UniqueSources != 3 || roundTrip.MatchTier != 4 {
 		t.Fatalf("roundTrip mismatch: %+v", roundTrip)
 	}
 
@@ -287,10 +295,42 @@ func TestSearchAndExploreQueryRoundTrip(t *testing.T) {
 		{"workType": {"bogus"}},
 		{"stream": {"maybe"}},
 		{"recursive": {"notbool"}},
+		{"precision": {"maybe"}},
 	} {
 		if _, err := protocol.ParseSearchBooksQuery(bad); err == nil {
 			t.Fatalf("expected error for %v", bad)
 		}
+	}
+
+	// Precision defaults to true when omitted, and round-trips explicit true/false cleanly.
+	if !(protocol.SearchBooksQuery{Q: "三体"}).IsPrecisionEnabled() {
+		t.Fatal("expected omitted Precision to default to IsPrecisionEnabled() == true")
+	}
+	omittedEnc := (protocol.SearchBooksQuery{Q: "三体"}).Encode()
+	if omittedEnc.Has("precision") {
+		t.Fatalf("expected omitted Precision not to encode precision param, got %v", omittedEnc)
+	}
+	precFalseQ := (protocol.SearchBooksQuery{Q: "三体"}).WithPrecision(false)
+	if precFalseQ.IsPrecisionEnabled() || precFalseQ.Encode().Get("precision") != "false" {
+		t.Fatalf("expected WithPrecision(false) -> precision=false, got %v", precFalseQ.Encode())
+	}
+	precFalseParsed, err := protocol.ParseSearchBooksQuery(precFalseQ.Encode())
+	if err != nil || precFalseParsed.Precision == nil || *precFalseParsed.Precision || precFalseParsed.IsPrecisionEnabled() {
+		t.Fatalf("expected precision=false round-trip, got %+v err=%v", precFalseParsed, err)
+	}
+	precTrueQ := (protocol.SearchBooksQuery{Q: "三体"}).WithPrecision(true)
+	if !precTrueQ.IsPrecisionEnabled() || precTrueQ.Encode().Get("precision") != "true" {
+		t.Fatalf("expected WithPrecision(true) -> precision=true, got %v", precTrueQ.Encode())
+	}
+	precTrueParsed, err := protocol.ParseSearchBooksQuery(precTrueQ.Encode())
+	if err != nil || precTrueParsed.Precision == nil || !*precTrueParsed.Precision || !precTrueParsed.IsPrecisionEnabled() {
+		t.Fatalf("expected precision=true round-trip, got %+v err=%v", precTrueParsed, err)
+	}
+	if p0, err := protocol.ParseSearchBooksQuery(url.Values{"precision": {"0"}}); err != nil || p0.IsPrecisionEnabled() {
+		t.Fatalf("expected precision=0 to parse as false, got %+v err=%v", p0, err)
+	}
+	if p1, err := protocol.ParseSearchBooksQuery(url.Values{"precision": {"1"}}); err != nil || !p1.IsPrecisionEnabled() {
+		t.Fatalf("expected precision=1 to parse as true, got %+v err=%v", p1, err)
 	}
 
 	recFalse := false
@@ -337,8 +377,13 @@ func TestSearchAndExploreQueryRoundTrip(t *testing.T) {
 		t.Fatalf("expected recursive=true round-trip, got %+v, err=%v", eTrueParsed, err)
 	}
 	eOmitted, err := protocol.ParseExploreBooksQuery(url.Values{"sourceId": {"library"}})
-	if err != nil || eOmitted.Shelf != nil || eOmitted.Recursive != nil {
-		t.Fatalf("expected omitted shelf/recursive to remain nil, got %+v, err=%v", eOmitted, err)
+	if err != nil || eOmitted.Shelf != nil || eOmitted.Recursive != nil || eOmitted.Precision != nil || !eOmitted.IsPrecisionEnabled() {
+		t.Fatalf("expected omitted shelf/recursive/precision to remain nil, got %+v, err=%v", eOmitted, err)
+	}
+	eqPrecFalse := (protocol.ExploreBooksQuery{SourceID: "library"}).WithPrecision(false)
+	ePrecParsed, err := protocol.ParseExploreBooksQuery(eqPrecFalse.Encode())
+	if err != nil || ePrecParsed.Precision == nil || *ePrecParsed.Precision || ePrecParsed.IsPrecisionEnabled() {
+		t.Fatalf("expected ExploreBooksQuery precision=false round-trip, got %+v err=%v", ePrecParsed, err)
 	}
 
 	for _, bad := range []url.Values{
@@ -347,6 +392,7 @@ func TestSearchAndExploreQueryRoundTrip(t *testing.T) {
 		{"format": {"INVALID"}},
 		{"workType": {"INVALID"}},
 		{"recursive": {"notbool"}},
+		{"precision": {"notbool"}},
 		{"status": {"paused"}},
 		{"order": {"random"}},
 	} {

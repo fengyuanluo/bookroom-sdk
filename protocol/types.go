@@ -216,6 +216,8 @@ type Book struct {
 	VerifiedPartialMD5 string           `json:"verifiedPartialMd5,omitempty"`
 	Alternates         []BookAlternate  `json:"alternates,omitempty"`
 	Score              *float64         `json:"score,omitempty"`
+	UniqueSources      int              `json:"uniqueSources,omitempty"`
+	MatchTier          int              `json:"matchTier,omitempty"`
 }
 
 // NormalizeBook ensures required OpenAPI slice/object fields on b are non-nil

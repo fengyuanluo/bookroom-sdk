@@ -221,3 +221,335 @@ func TestRelevanceRegressionFixes(t *testing.T) {
 		t.Fatal("distinct traditional volume markers must not merge")
 	}
 }
+
+func TestUniqueProvidersVsAlternateCount(t *testing.T) {
+	// UniqueProviders > 0 uses distinct-source consensus: min(120, max(0, UniqueProviders-1)*20)
+	// and ignores AlternateCount so same-source multi-format editions do not inflate score.
+	sameSourceManyFormats := relevance.Candidate{
+		Title:           "三体",
+		UniqueProviders: 1,
+		AlternateCount:  6,
+	}
+	threeSources := relevance.Candidate{
+		Title:           "三体",
+		UniqueProviders: 3,
+		AlternateCount:  0,
+	}
+	tenSources := relevance.Candidate{
+		Title:           "三体",
+		UniqueProviders: 10,
+	}
+	legacyAlternates := relevance.Candidate{
+		Title:           "三体",
+		UniqueProviders: 0,
+		AlternateCount:  2,
+	}
+
+	d1 := relevance.ScoreDetail("三体", sameSourceManyFormats)
+	d3 := relevance.ScoreDetail("三体", threeSources)
+	d10 := relevance.ScoreDetail("三体", tenSources)
+	dLegacy := relevance.ScoreDetail("三体", legacyAlternates)
+
+	if d1.QualityBonus != 0 || d1.Score != 1000 {
+		t.Fatalf("UniqueProviders=1 should yield 0 consensus bonus even with AlternateCount=6, got %+v", d1)
+	}
+	if d3.QualityBonus != 40 || d3.Score != 1040 {
+		t.Fatalf("UniqueProviders=3 should yield 40 consensus bonus, got %+v", d3)
+	}
+	if d10.QualityBonus != 120 || d10.Score != 1120 {
+		t.Fatalf("UniqueProviders=10 should cap consensus bonus at 120, got %+v", d10)
+	}
+	if dLegacy.QualityBonus != 30 || dLegacy.Score != 1030 {
+		t.Fatalf("UniqueProviders=0 should fall back to AlternateCount*15=30, got %+v", dLegacy)
+	}
+	if d3.Score <= d1.Score {
+		t.Fatalf("3 unique sources (%v) must outrank 1 source with 6 alternates (%v)", d3.Score, d1.Score)
+	}
+}
+
+func TestScoreDetailBucketsAndPrecisionMatch(t *testing.T) {
+	cases := []struct {
+		name          string
+		query         string
+		cand          relevance.Candidate
+		wantBucket    relevance.MatchBucket
+		wantPrecision bool
+	}{
+		{
+			name:          "exact_title",
+			query:         "三体",
+			cand:          relevance.Candidate{Title: "《三体》"},
+			wantBucket:    relevance.BucketExact,
+			wantPrecision: true,
+		},
+		{
+			name:          "exact_author",
+			query:         "刘慈欣",
+			cand:          relevance.Candidate{Title: "球状闪电", Authors: []string{"刘慈欣"}},
+			wantBucket:    relevance.BucketExact,
+			wantPrecision: true,
+		},
+		{
+			name:          "exact_title_author_split_spaced",
+			query:         "三体 刘慈欣",
+			cand:          relevance.Candidate{Title: "三体", Authors: []string{"刘慈欣"}},
+			wantBucket:    relevance.BucketExact,
+			wantPrecision: true,
+		},
+		{
+			name:          "exact_author_title_split_spaced",
+			query:         "刘慈欣 三体",
+			cand:          relevance.Candidate{Title: "三体", Authors: []string{"刘慈欣"}},
+			wantBucket:    relevance.BucketExact,
+			wantPrecision: true,
+		},
+		{
+			name:          "exact_title_author_split_spaceless",
+			query:         "三体刘慈欣",
+			cand:          relevance.Candidate{Title: "三体", Authors: []string{"刘慈欣"}},
+			wantBucket:    relevance.BucketExact,
+			wantPrecision: true,
+		},
+		{
+			name:          "exact_latin_title_author_split",
+			query:         "Dune Frank Herbert",
+			cand:          relevance.Candidate{Title: "Dune", Authors: []string{"Frank Herbert"}},
+			wantBucket:    relevance.BucketExact,
+			wantPrecision: true,
+		},
+		{
+			name:          "non_boundary_split_not_exact",
+			query:         "ab cd",
+			cand:          relevance.Candidate{Title: "abc", Authors: []string{"d"}},
+			wantBucket:    relevance.BucketNone,
+			wantPrecision: false,
+		},
+		{
+			name:          "strong_title_prefix",
+			query:         "三体",
+			cand:          relevance.Candidate{Title: "三体 第2部"},
+			wantBucket:    relevance.BucketStrong,
+			wantPrecision: true,
+		},
+		{
+			name:          "strong_multi_token_all_in_title",
+			query:         "三体 刘慈欣",
+			cand:          relevance.Candidate{Title: "三体全集刘慈欣访谈", Authors: []string{"路人"}},
+			wantBucket:    relevance.BucketStrong,
+			wantPrecision: true,
+		},
+		{
+			name:          "strong_title_author_combined",
+			query:         "Dune Herbert",
+			cand:          relevance.Candidate{Title: "Dune Messiah", Authors: []string{"Frank Herbert"}},
+			wantBucket:    relevance.BucketStrong,
+			wantPrecision: true,
+		},
+		{
+			name:          "contains_title",
+			query:         "三体",
+			cand:          relevance.Candidate{Title: "重读三体笔记"},
+			wantBucket:    relevance.BucketContains,
+			wantPrecision: true,
+		},
+		{
+			name:          "contains_author",
+			query:         "慈欣",
+			cand:          relevance.Candidate{Title: "未知书", Authors: []string{"刘慈欣"}},
+			wantBucket:    relevance.BucketContains,
+			wantPrecision: true,
+		},
+		{
+			name:          "contains_tag_match",
+			query:         "克苏鲁",
+			cand:          relevance.Candidate{Title: "无关书名", Tags: []string{"暂无", "克苏鲁", "奇幻"}},
+			wantBucket:    relevance.BucketContains,
+			wantPrecision: true,
+		},
+		{
+			name:          "tag_short_ascii_bounded",
+			query:         "go",
+			cand:          relevance.Candidate{Title: "Fruit", Tags: []string{"mango"}},
+			wantBucket:    relevance.BucketNone,
+			wantPrecision: false,
+		},
+		{
+			name:          "metadata_description_only",
+			query:         "三体",
+			cand:          relevance.Candidate{Title: "随笔集", Description: "推荐三体全集", UniqueProviders: 5, Cached: true, HasCover: true},
+			wantBucket:    relevance.BucketMetadata,
+			wantPrecision: false,
+		},
+		{
+			name:          "placeholder_description_ignored",
+			query:         "暂无",
+			cand:          relevance.Candidate{Title: "无关书名", Description: "暂无简介"},
+			wantBucket:    relevance.BucketNone,
+			wantPrecision: false,
+		},
+		{
+			name:          "zero_match_no_bonus",
+			query:         "三体",
+			cand:          relevance.Candidate{Title: "完全无关", Authors: []string{"旁人"}, UniqueProviders: 8, Cached: true, HasCover: true},
+			wantBucket:    relevance.BucketNone,
+			wantPrecision: false,
+		},
+		{
+			name:          "blank_query",
+			query:         "   ",
+			cand:          relevance.Candidate{Title: "三体"},
+			wantBucket:    relevance.BucketNone,
+			wantPrecision: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			d := relevance.ScoreDetail(tc.query, tc.cand)
+			if d.Bucket != tc.wantBucket {
+				t.Fatalf("Bucket = %v (%d), want %v (%d); detail=%+v", d.Bucket, d.Bucket, tc.wantBucket, tc.wantBucket, d)
+			}
+			if d.PrecisionMatch != tc.wantPrecision || relevance.IsPrecisionMatch(tc.query, tc.cand) != tc.wantPrecision {
+				t.Fatalf("PrecisionMatch = %v, want %v; detail=%+v", d.PrecisionMatch, tc.wantPrecision, d)
+			}
+			if tc.wantBucket == relevance.BucketNone && (d.Score > 0 || d.QualityBonus != 0) {
+				t.Fatalf("BucketNone must have score <= 0 and QualityBonus == 0, got %+v", d)
+			}
+			if d.Score != relevance.Score(tc.query, tc.cand) {
+				t.Fatalf("ScoreDetail.Score (%v) != Score (%v)", d.Score, relevance.Score(tc.query, tc.cand))
+			}
+		})
+	}
+}
+
+func TestHasDerivativeMarkerAndDemotion(t *testing.T) {
+	positives := []string{
+		"三体同人",
+		"三体深度解读",
+		"三體解讀",
+		"三体剧情解析",
+		"通关攻略",
+		"全书剧透",
+		"三体導讀",
+		"三体书评集",
+		"三体番外合集",
+		"三体资料集",
+		"三体设定集",
+		"三体读书笔记",
+		"Three Body Fanfic",
+		"Dune Fan Fiction",
+		"Dune_Summary",
+		"Dune: Study Guide",
+		"The Dune Companion",
+		"Dune Analysis",
+		"Book Review: Dune",
+		"Dune Workbook",
+		"Ｄｕｎｅ　Ｓｕｍｍａｒｙ",
+	}
+	for _, title := range positives {
+		if !relevance.HasDerivativeMarker(title) {
+			t.Fatalf("expected HasDerivativeMarker(%q) == true", title)
+		}
+	}
+
+	negatives := []string{
+		"三体",
+		"三体 第2部：黑暗森林",
+		"重读三体笔记",
+		"The Preview",
+		"Psychoanalysis Today",
+		"Dune Messiah",
+	}
+	for _, title := range negatives {
+		if relevance.HasDerivativeMarker(title) {
+			t.Fatalf("expected HasDerivativeMarker(%q) == false", title)
+		}
+	}
+
+	// Canonical works must strictly outrank high-consensus cached derivatives when query has no derivative marker.
+	type namedCand struct {
+		ID   string
+		Cand relevance.Candidate
+	}
+	candidates := []namedCand{
+		{ID: "fanfic_hi", Cand: relevance.Candidate{Title: "三体同人", Authors: []string{"同人作者"}, Tier: "cached", Cached: true, HasCover: true, UniqueProviders: 10}},
+		{ID: "bracket_fanfic", Cand: relevance.Candidate{Title: "三体（同人）", Authors: []string{"作者"}, Tier: "cached", Cached: true, HasCover: true, UniqueProviders: 5}},
+		{ID: "analysis_hi", Cand: relevance.Candidate{Title: "三体深度解读", Authors: []string{"学者"}, Tier: "cached", Cached: true, HasCover: true, UniqueProviders: 6}},
+		{ID: "desc_only", Cand: relevance.Candidate{Title: "科幻杂志", Description: "专题：三体", UniqueProviders: 4}},
+		{ID: "canon_vol", Cand: relevance.Candidate{Title: "三体 第2部", Tier: "online", UniqueProviders: 1}},
+		{ID: "canon_exact", Cand: relevance.Candidate{Title: "《三体》", Tier: "online", UniqueProviders: 1}},
+	}
+
+	ranked := relevance.Rank("三体", candidates, func(it namedCand) relevance.Candidate { return it.Cand })
+	got := make([]string, len(ranked))
+	for i, it := range ranked {
+		got[i] = it.ID
+	}
+	if got[0] != "canon_exact" || got[1] != "canon_vol" {
+		t.Fatalf("expected canonical exact and volume first, got %v", got)
+	}
+	if got[len(got)-1] != "desc_only" {
+		t.Fatalf("expected description-only last among matches, got %v", got)
+	}
+
+	fanficDetail := relevance.ScoreDetail("三体", candidates[0].Cand)
+	bracketDetail := relevance.ScoreDetail("三体", candidates[1].Cand)
+	canonVolDetail := relevance.ScoreDetail("三体", candidates[4].Cand)
+	if !fanficDetail.IsDerivative || fanficDetail.DerivativePenalty != 280 || fanficDetail.Bucket > relevance.BucketContains {
+		t.Fatalf("unexpected fanfic ScoreDetail: %+v", fanficDetail)
+	}
+	if bracketDetail.Score >= canonVolDetail.Score {
+		t.Fatalf("bracketed derivative (%v) must score below canonical volume (%v)", bracketDetail.Score, canonVolDetail.Score)
+	}
+
+	// When query explicitly contains derivative marker, no demotion penalty is applied.
+	qWithFanfic := relevance.ScoreDetail("三体同人", candidates[0].Cand)
+	if qWithFanfic.DerivativePenalty != 0 || qWithFanfic.Bucket != relevance.BucketExact || qWithFanfic.Score < 1000 {
+		t.Fatalf("expected no derivative penalty when query includes '同人', got %+v", qWithFanfic)
+	}
+	qWithAnalysis := relevance.ScoreDetail("三体深度解读", candidates[2].Cand)
+	if qWithAnalysis.DerivativePenalty != 0 || qWithAnalysis.Bucket != relevance.BucketExact {
+		t.Fatalf("expected no derivative penalty when query includes '解读', got %+v", qWithAnalysis)
+	}
+	duneSummary := relevance.Candidate{Title: "Dune Summary", Authors: []string{"Helper"}}
+	if d := relevance.ScoreDetail("Dune summary", duneSummary); d.DerivativePenalty != 0 || d.Bucket != relevance.BucketExact {
+		t.Fatalf("expected no derivative penalty when query includes 'summary', got %+v", d)
+	}
+	if d := relevance.ScoreDetail("Dune", duneSummary); d.DerivativePenalty != 280 || d.Bucket > relevance.BucketContains {
+		t.Fatalf("expected derivative penalty for 'Dune Summary' on query 'Dune', got %+v", d)
+	}
+}
+
+func TestScorerMethodsBucketsAndTieStability(t *testing.T) {
+	t2s := strings.NewReplacer("體", "体", "劉", "刘", "解", "解", "讀", "读").Replace
+	sc := relevance.New(relevance.WithNormalizer(t2s))
+
+	tradExact := relevance.Candidate{Title: "《三體》", Authors: []string{"劉慈欣"}, UniqueProviders: 1}
+	tradDeriv := relevance.Candidate{Title: "三體解讀", Authors: []string{"評論家"}, UniqueProviders: 4, Cached: true}
+	if !sc.IsPrecisionMatch("三体", tradExact) {
+		t.Fatal("expected Scorer.IsPrecisionMatch true for Traditional title")
+	}
+	if !sc.HasDerivativeMarker("三體解讀") {
+		t.Fatal("expected Scorer.HasDerivativeMarker true for Traditional '解讀'")
+	}
+	rankedCands := sc.Rank("三体", []relevance.Candidate{tradDeriv, tradExact})
+	if rankedCands[0].Title != "《三體》" {
+		t.Fatalf("expected Scorer.Rank to put canonical Traditional exact match first, got %+v", rankedCands)
+	}
+
+	// Tie preservation on identical bucket + score.
+	type tieItem struct {
+		ID   string
+		Cand relevance.Candidate
+	}
+	ties := []tieItem{
+		{ID: "first", Cand: relevance.Candidate{Title: "三体", UniqueProviders: 2}},
+		{ID: "second", Cand: relevance.Candidate{Title: "三体", UniqueProviders: 2}},
+		{ID: "zero_a", Cand: relevance.Candidate{Title: "无关A"}},
+		{ID: "zero_b", Cand: relevance.Candidate{Title: "无关B"}},
+	}
+	rankedTies := relevance.RankWithScorer(sc, "三体", ties, func(it tieItem) relevance.Candidate { return it.Cand })
+	if rankedTies[0].ID != "first" || rankedTies[1].ID != "second" || rankedTies[2].ID != "zero_a" || rankedTies[3].ID != "zero_b" {
+		t.Fatalf("expected stable tie order, got %+v", rankedTies)
+	}
+}

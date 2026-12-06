@@ -13,12 +13,14 @@ import (
 	"mime"
 	"net/http"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/fengyuanluo/bookroom-sdk/ndjson"
 	"github.com/fengyuanluo/bookroom-sdk/protocol"
+	"github.com/fengyuanluo/bookroom-sdk/relevance"
 )
 
 // Sentinel errors providers can wrap or return for deterministic HTTP Problem mapping.
@@ -178,7 +180,7 @@ type server struct {
 // NewHandler builds a standard library http.Handler mounting BookRoom's search,
 // library, streaming NDJSON, and explore endpoints from the interfaces implemented by impl.
 func NewHandler(impl any, opts ...Option) http.Handler {
-	cfg := config{version: "0.2.0"}
+	cfg := config{version: "0.3.0"}
 	for _, opt := range opts {
 		if opt != nil {
 			opt(&cfg)
@@ -891,6 +893,66 @@ func normalizeBookPage(page protocol.BookPage) protocol.BookPage {
 
 func normalizeBook(b protocol.Book) protocol.Book {
 	return protocol.NormalizeBook(b)
+}
+
+// CandidateFromBook maps a protocol.Book into a relevance.Candidate for scoring and ranking.
+func CandidateFromBook(b protocol.Book) relevance.Candidate {
+	cached := b.Cached != nil && *b.Cached
+	return relevance.Candidate{
+		Title:           b.Title,
+		Authors:         b.Authors,
+		Description:     b.Description,
+		Tags:            b.Tags,
+		Tier:            string(b.Tier),
+		Cached:          cached,
+		HasCover:        b.HasCover,
+		AlternateCount:  len(b.Alternates),
+		UniqueProviders: b.UniqueSources,
+	}
+}
+
+// FilterPrecisionBooks returns a cloned slice keeping all books when precision is disabled
+// (or q.Q is blank), and only precision matches (Bucket >= BucketContains) when enabled.
+func FilterPrecisionBooks(q protocol.SearchBooksQuery, books []protocol.Book, opts ...relevance.Option) []protocol.Book {
+	if len(books) == 0 || strings.TrimSpace(q.Q) == "" || !q.IsPrecisionEnabled() {
+		return slices.Clone(books)
+	}
+	sc := relevance.New(opts...)
+	out := make([]protocol.Book, 0, len(books))
+	for _, b := range books {
+		if sc.IsPrecisionMatch(q.Q, CandidateFromBook(b)) {
+			out = append(out, b)
+		}
+	}
+	return out
+}
+
+// RankBooks evaluates books against q using relevance.ScoreDetail, applies precision
+// filtering when q.IsPrecisionEnabled() is true, populates unset MatchTier/Score fields,
+// and stably sorts results by descending MatchBucket then descending Score.
+func RankBooks(q protocol.SearchBooksQuery, books []protocol.Book, opts ...relevance.Option) []protocol.Book {
+	if len(books) == 0 || strings.TrimSpace(q.Q) == "" {
+		return slices.Clone(books)
+	}
+	sc := relevance.New(opts...)
+	precision := q.IsPrecisionEnabled()
+
+	filtered := make([]protocol.Book, 0, len(books))
+	for _, b := range books {
+		detail := sc.ScoreDetail(q.Q, CandidateFromBook(b))
+		if precision && !detail.PrecisionMatch {
+			continue
+		}
+		if b.MatchTier == 0 && detail.Bucket > 0 {
+			b.MatchTier = int(detail.Bucket)
+		}
+		if b.Score == nil {
+			score := detail.Score
+			b.Score = &score
+		}
+		filtered = append(filtered, b)
+	}
+	return relevance.RankWithScorer(sc, q.Q, filtered, CandidateFromBook)
 }
 
 func writeJSON(w http.ResponseWriter, status int, body any) {

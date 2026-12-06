@@ -31,6 +31,22 @@ type SearchBooksQuery struct {
 	Sort      string
 	Order     string
 	Stream    *bool
+	Precision *bool
+}
+
+// IsPrecisionEnabled reports whether precision filtering is enabled for q.
+// Precision defaults to true when omitted.
+func (q SearchBooksQuery) IsPrecisionEnabled() bool {
+	if q.Precision == nil {
+		return true
+	}
+	return *q.Precision
+}
+
+// WithPrecision returns a copy of q with Precision explicitly set.
+func (q SearchBooksQuery) WithPrecision(enabled bool) SearchBooksQuery {
+	q.Precision = &enabled
+	return q
 }
 
 // ParseSearchBooksQuery parses and validates GET /api/v1/books query parameters.
@@ -91,15 +107,10 @@ func ParseSearchBooksQuery(values url.Values) (SearchBooksQuery, error) {
 		s := values.Get("shelf")
 		q.Shelf = &s
 	}
-	if rawRec := strings.TrimSpace(values.Get("recursive")); rawRec != "" {
-		b, err := strconv.ParseBool(rawRec)
-		if err != nil {
-			return SearchBooksQuery{}, validationProblem("invalid recursive parameter", FieldError{
-				Field:   "recursive",
-				Message: "must be a boolean",
-			})
-		}
-		q.Recursive = b
+	if rawRec, err := parseOptionalBoolParam(values, "recursive"); err != nil {
+		return SearchBooksQuery{}, err
+	} else if rawRec != nil {
+		q.Recursive = *rawRec
 	}
 	if tag := values.Get("tag"); tag != "" {
 		q.Tag = tag
@@ -127,6 +138,11 @@ func ParseSearchBooksQuery(values url.Values) (SearchBooksQuery, error) {
 				Message: "must be one of 0, 1, false, true",
 			})
 		}
+	}
+	if prec, err := parseOptionalBoolParam(values, "precision"); err != nil {
+		return SearchBooksQuery{}, err
+	} else {
+		q.Precision = prec
 	}
 
 	return q, nil
@@ -178,6 +194,9 @@ func (q SearchBooksQuery) Encode() url.Values {
 			v.Set("stream", "0")
 		}
 	}
+	if q.Precision != nil {
+		v.Set("precision", strconv.FormatBool(*q.Precision))
+	}
 	return v
 }
 
@@ -198,8 +217,24 @@ type ExploreBooksQuery struct {
 	Status    string
 	Sort      string
 	Order     string
+	Precision *bool
 	Filters   map[string]string
 	Values    map[string]string
+}
+
+// IsPrecisionEnabled reports whether precision filtering is enabled for q.
+// Precision defaults to true when omitted.
+func (q ExploreBooksQuery) IsPrecisionEnabled() bool {
+	if q.Precision == nil {
+		return true
+	}
+	return *q.Precision
+}
+
+// WithPrecision returns a copy of q with Precision explicitly set.
+func (q ExploreBooksQuery) WithPrecision(enabled bool) ExploreBooksQuery {
+	q.Precision = &enabled
+	return q
 }
 
 // ParseExploreBooksQuery parses and validates GET /api/v1/explore/books query parameters.
@@ -264,15 +299,10 @@ func ParseExploreBooksQuery(values url.Values) (ExploreBooksQuery, error) {
 		s := values.Get("shelf")
 		q.Shelf = &s
 	}
-	if rawRec := strings.TrimSpace(values.Get("recursive")); rawRec != "" {
-		b, err := strconv.ParseBool(rawRec)
-		if err != nil {
-			return ExploreBooksQuery{}, validationProblem("invalid recursive parameter", FieldError{
-				Field:   "recursive",
-				Message: "must be a boolean",
-			})
-		}
-		q.Recursive = &b
+	if rec, err := parseOptionalBoolParam(values, "recursive"); err != nil {
+		return ExploreBooksQuery{}, err
+	} else {
+		q.Recursive = rec
 	}
 	q.Tag = values.Get("tag")
 	if rawStatus := strings.TrimSpace(values.Get("status")); rawStatus != "" {
@@ -295,6 +325,11 @@ func ParseExploreBooksQuery(values url.Values) (ExploreBooksQuery, error) {
 			})
 		}
 		q.Order = rawOrder
+	}
+	if prec, err := parseOptionalBoolParam(values, "precision"); err != nil {
+		return ExploreBooksQuery{}, err
+	} else {
+		q.Precision = prec
 	}
 
 	for key, vals := range values {
@@ -365,6 +400,9 @@ func (q ExploreBooksQuery) Encode() url.Values {
 	if q.Order != "" {
 		v.Set("order", q.Order)
 	}
+	if q.Precision != nil {
+		v.Set("precision", strconv.FormatBool(*q.Precision))
+	}
 	if len(q.Filters) > 0 {
 		keys := make([]string, 0, len(q.Filters))
 		for k := range q.Filters {
@@ -390,6 +428,21 @@ func (q ExploreBooksQuery) Encode() url.Values {
 		}
 	}
 	return v
+}
+
+func parseOptionalBoolParam(values url.Values, field string) (*bool, error) {
+	raw := strings.TrimSpace(values.Get(field))
+	if raw == "" {
+		return nil, nil
+	}
+	b, err := strconv.ParseBool(raw)
+	if err != nil {
+		return nil, validationProblem("invalid "+field+" parameter", FieldError{
+			Field:   field,
+			Message: "must be a boolean",
+		})
+	}
+	return &b, nil
 }
 
 func validationProblem(detail string, fields ...FieldError) Problem {

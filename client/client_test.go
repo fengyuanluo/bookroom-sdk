@@ -340,3 +340,76 @@ func TestClientSecurityAndHardening(t *testing.T) {
 		t.Fatalf("expected 429 retryable Problem from SearchStream error frame, got %#v", err)
 	}
 }
+
+func TestClientPrecisionQueryForwarding(t *testing.T) {
+	type recordedReq struct {
+		path      string
+		precision string
+		hasPrec   bool
+		stream    string
+	}
+	var got []recordedReq
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		got = append(got, recordedReq{
+			path:      r.URL.Path,
+			precision: q.Get("precision"),
+			hasPrec:   q.Has("precision"),
+			stream:    q.Get("stream"),
+		})
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(protocol.BookPage{Items: []protocol.Book{}, Total: 0})
+	}))
+	defer ts.Close()
+
+	c, err := client.New(ts.URL)
+	if err != nil {
+		t.Fatalf("client.New: %v", err)
+	}
+	ctx := context.Background()
+
+	// 1. Omitted Precision -> no precision query param on wire; SearchQueryParams matches.
+	omittedParams := client.SearchQueryParams(protocol.SearchBooksQuery{Q: "三体"}, false)
+	if omittedParams.Has("precision") {
+		t.Fatalf("expected SearchQueryParams to omit unset precision, got %v", omittedParams)
+	}
+	if _, err := c.Search(ctx, protocol.SearchBooksQuery{Q: "三体"}); err != nil {
+		t.Fatalf("Search omitted precision: %v", err)
+	}
+
+	// 2. Explicit precision=false forwarded on Search, SearchStream, and ExploreBooks.
+	if _, err := c.Search(ctx, (protocol.SearchBooksQuery{Q: "三体"}).WithPrecision(false)); err != nil {
+		t.Fatalf("Search precision=false: %v", err)
+	}
+	if _, err := c.SearchStream(ctx, (protocol.SearchBooksQuery{Q: "三体"}).WithPrecision(false), nil); err != nil {
+		t.Fatalf("SearchStream precision=false: %v", err)
+	}
+	if _, err := c.ExploreBooks(ctx, (protocol.ExploreBooksQuery{Q: "三体"}).WithPrecision(false)); err != nil {
+		t.Fatalf("ExploreBooks precision=false: %v", err)
+	}
+
+	// 3. Explicit precision=true forwarded cleanly.
+	if _, err := c.Search(ctx, (protocol.SearchBooksQuery{Q: "三体"}).WithPrecision(true)); err != nil {
+		t.Fatalf("Search precision=true: %v", err)
+	}
+
+	if len(got) != 5 {
+		t.Fatalf("expected 5 recorded requests, got %d", len(got))
+	}
+	if got[0].hasPrec {
+		t.Fatalf("expected omitted precision on req 0, got %+v", got[0])
+	}
+	if !got[1].hasPrec || got[1].precision != "false" {
+		t.Fatalf("expected precision=false on Search req 1, got %+v", got[1])
+	}
+	if !got[2].hasPrec || got[2].precision != "false" || got[2].stream != "1" {
+		t.Fatalf("expected precision=false&stream=1 on SearchStream req 2, got %+v", got[2])
+	}
+	if !got[3].hasPrec || got[3].precision != "false" || got[3].path != "/api/v1/explore/books" {
+		t.Fatalf("expected precision=false on ExploreBooks req 3, got %+v", got[3])
+	}
+	if !got[4].hasPrec || got[4].precision != "true" {
+		t.Fatalf("expected precision=true on Search req 4, got %+v", got[4])
+	}
+}

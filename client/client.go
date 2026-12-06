@@ -110,7 +110,7 @@ func New(baseURL string, opts ...Option) (*Client, error) {
 	transport := defaultTransport()
 	c := &Client{
 		baseURL:   trimmed,
-		userAgent: "bookroom-sdk/0.2",
+		userAgent: "bookroom-sdk/0.3",
 	}
 	c.httpClient = &http.Client{
 		Transport:     transport,
@@ -170,18 +170,28 @@ func (c *Client) ListSources(ctx context.Context) (protocol.SubSourceListRespons
 	return out, err
 }
 
+// SearchQueryParams builds url.Values for GET /api/v1/books, forwarding optional
+// precision (`precision=false` when explicitly disabled, `precision=true` when explicitly
+// enabled, omitted when unset) and streaming negotiation.
+func SearchQueryParams(q protocol.SearchBooksQuery, stream bool) url.Values {
+	params := q.Encode()
+	if stream {
+		params.Set("stream", "1")
+	}
+	return params
+}
+
 // Search performs a synchronous JSON search via GET /api/v1/books.
 func (c *Client) Search(ctx context.Context, q protocol.SearchBooksQuery) (protocol.BookPage, error) {
 	var out protocol.BookPage
-	err := c.getJSON(ctx, "/api/v1/books", q.Encode(), &out)
+	err := c.getJSON(ctx, "/api/v1/books", SearchQueryParams(q, false), &out)
 	return out, err
 }
 
 // SearchStream executes GET /api/v1/books?stream=1 with NDJSON negotiation, falling back
 // cleanly to standard JSON BookPage responses when the server does not stream.
 func (c *Client) SearchStream(ctx context.Context, q protocol.SearchBooksQuery, onFrame func(protocol.StreamFrame) error) (protocol.BookPage, error) {
-	params := q.Encode()
-	params.Set("stream", "1")
+	params := SearchQueryParams(q, true)
 
 	resp, err := c.do(ctx, http.MethodGet, "/api/v1/books", params, nil, ndjson.MediaType+", application/json;q=0.9")
 	if err != nil {
