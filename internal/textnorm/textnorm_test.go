@@ -323,6 +323,12 @@ func TestINV24TSParityHelpers(t *testing.T) {
 	if got := NormalizeAuthorForMatch([]string{"作者：［英］Jane Austen 著"}, nil); got != "jane austen" {
 		t.Fatalf("NormalizeAuthorForMatch(prefix+tag+role) = %q", got)
 	}
+	if got := NormalizeAuthorForMatch([]string{"未知", "佚名", "N/A", "Ｎ／Ａ", "暂无"}, nil); got != "" {
+		t.Fatalf("NormalizeAuthorForMatch(junk placeholders w/ N/A) = %q, want empty", got)
+	}
+	if got := NormalizeAuthorForMatch([]string{"N/A", "Jane Doe"}, nil); got != "jane doe" {
+		t.Fatalf("NormalizeAuthorForMatch(N/A + author) = %q, want %q", got, "jane doe")
+	}
 }
 
 func BenchmarkCollapseMatchRunes(b *testing.B) {

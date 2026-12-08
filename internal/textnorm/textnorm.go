@@ -606,7 +606,7 @@ func NormalizeAuthorForMatchWithLang(authors []string, lang string, custom func(
 	}
 	var parts []string
 	for _, raw := range authors {
-		if raw == "" || strings.ContainsAny(raw, "\r\n") || utf8.RuneCountInString(strings.TrimSpace(raw)) > 80 {
+		if raw == "" || strings.ContainsAny(raw, "\r\n") || utf8.RuneCountInString(strings.TrimSpace(raw)) > 80 || IsJunkPlaceholder(raw, custom) {
 			continue
 		}
 		for _, seg := range SplitAuthorSegments(raw, lang) {
