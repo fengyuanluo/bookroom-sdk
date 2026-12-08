@@ -41,7 +41,7 @@ go get github.com/fengyuanluo/bookroom-sdk
 | [`relevance`](./relevance) | Built-in Trad->Simp folding, ISBN/CJK/Latin scoring, `Consensus` | 内建简繁归一、ISBN/中英文相关性打分与多源共识计数 |
 | [`ndjson`](./ndjson) | Streaming NDJSON `WantsStream`, `Writer`, `ReadStreamWithOptions` | 流式协商、并发安全帧写入与容错行读取 |
 | [`client`](./client) | Typed HTTP & NDJSON client with `WithRetry` and `IdleTimeout` | 支持重试与流式空闲超时的强类型 HTTP/NDJSON 客户端 |
-| [`provider`](./provider) | Compile-time `SourcePlugin` builder, 3-mode auth & delegated JWT | 编译期强类型 `SourcePlugin` 适配器、三模鉴权与主库代签 JWT 校验 |
+| [`provider`](./provider) | Compile-time `SourcePlugin` builder, 4-mode auth & delegated JWT | 编译期强类型 `SourcePlugin` 适配器、四模鉴权与主库代签 JWT 校验 |
 
 ---
 
