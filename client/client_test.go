@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/fengyuanluo/bookroom-sdk/client"
 	"github.com/fengyuanluo/bookroom-sdk/ndjson"
@@ -71,8 +72,12 @@ func TestClientValidationAndFallbackBehavior(t *testing.T) {
 	if gotAuth != "Bearer dyn-tok" || gotCustomHeader != "reader-1" {
 		t.Fatalf("headers auth=%q custom=%q", gotAuth, gotCustomHeader)
 	}
-	if len(page.Items) != 1 || len(frames) != 2 || frames[0] != protocol.FrameBatch || frames[1] != protocol.FrameDone {
-		t.Fatalf("fallback frames=%v page=%+v", frames, page)
+	if len(page.Items) != 1 || page.Items[0].Title != "FallbackBook" {
+		t.Fatalf("expected JSON page fallback to decode BookPage, got %+v", page)
+	}
+	// SDK-WIRE-008: Do NOT fabricate fake NDJSON frames on non-NDJSON JSON responses.
+	if len(frames) != 0 {
+		t.Fatalf("expected 0 synthetic NDJSON frames for JSON response, got %v", frames)
 	}
 
 	// 2. Interrupted NDJSON stream returns ErrStreamInterrupted while returning partial items.
@@ -411,5 +416,74 @@ func TestClientPrecisionQueryForwarding(t *testing.T) {
 	}
 	if !got[4].hasPrec || got[4].precision != "true" {
 		t.Fatalf("expected precision=true on Search req 4, got %+v", got[4])
+	}
+}
+
+func TestClientWave0RetryUAIdleTimeoutAndProblemInference(t *testing.T) {
+	// 1. Semver User-Agent + WithRetry honoring 429 Retry-After.
+	var attempts int
+	var seenUA string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		attempts++
+		seenUA = r.Header.Get("User-Agent")
+		if attempts == 1 {
+			w.Header().Set("Retry-After", "0")
+			w.Header().Set("Content-Type", "application/problem+json")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(`{"type":"/problems/rate-limited","title":"Too Many Requests","status":429,"detail":"slow down"}`))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(protocol.SubSourceListResponse{Items: []protocol.SubSource{}, Total: 0})
+	}))
+	defer srv.Close()
+
+	c, err := client.New(srv.URL, client.WithRetry(client.RetryPolicy{
+		MaxRetries: 2,
+		BaseDelay:  5 * time.Millisecond,
+		MaxDelay:   20 * time.Millisecond,
+	}))
+	if err != nil {
+		t.Fatalf("client.New: %v", err)
+	}
+	if _, err := c.ListSources(context.Background()); err != nil {
+		t.Fatalf("ListSources with retry failed: %v", err)
+	}
+	if attempts != 2 {
+		t.Fatalf("expected 2 attempts, got %d", attempts)
+	}
+	if seenUA != "bookroom-sdk/v0.4.0" {
+		t.Fatalf("User-Agent = %q, want bookroom-sdk/v0.4.0", seenUA)
+	}
+
+	// 2. Retry-After header & retryable inference when Problem JSON omits code/retryable.
+	probSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Retry-After", "12")
+		w.Header().Set("Content-Type", "application/problem+json")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write([]byte(`{"type":"/problems/rate-limited","title":"Too Many Requests","status":429,"detail":"wait"}`))
+	}))
+	defer probSrv.Close()
+	pc, _ := client.New(probSrv.URL)
+	_, err = pc.ListSources(context.Background())
+	var prob protocol.Problem
+	if !errors.As(err, &prob) || !prob.Retryable || prob.RetryAfterSeconds == nil || *prob.RetryAfterSeconds != 12 {
+		t.Fatalf("expected inferred retryable=true and RetryAfterSeconds=12, got %#v", err)
+	}
+
+	// 3. SearchStream idle timeout aborts stalled stream promptly.
+	stalledSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		nw := ndjson.NewWriter(w)
+		_ = nw.WriteStart("q", 1, 10)
+		select {
+		case <-r.Context().Done():
+		case <-time.After(2 * time.Second):
+		}
+	}))
+	defer stalledSrv.Close()
+	sc, _ := client.New(stalledSrv.URL, client.WithStreamIdleTimeout(30*time.Millisecond))
+	_, err = sc.SearchStream(context.Background(), protocol.SearchBooksQuery{Q: "q"}, nil)
+	if !errors.Is(err, ndjson.ErrStreamIdleTimeout) {
+		t.Fatalf("expected ErrStreamIdleTimeout, got %v", err)
 	}
 }

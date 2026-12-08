@@ -22,12 +22,22 @@ import (
 )
 
 const (
-	defaultRequestTimeout = 30 * time.Second
-	maxJSONResponseBytes  = 32 << 20 // 32 MiB
+	defaultRequestTimeout    = 30 * time.Second
+	defaultStreamIdleTimeout = 60 * time.Second
+	maxJSONResponseBytes     = 32 << 20 // 32 MiB
+	defaultUserAgent         = "bookroom-sdk/v0.4.0"
 )
 
 // ErrStreamInterrupted is returned when an NDJSON search stream reaches EOF without a `done` or `error` frame.
 var ErrStreamInterrupted = fmt.Errorf("client: search stream interrupted before completion: %w", io.ErrUnexpectedEOF)
+
+// RetryPolicy configures automatic retries for idempotent requests (GET/HEAD/OPTIONS)
+// on transient transport errors, 429/5xx responses, or retryable Problem responses.
+type RetryPolicy struct {
+	MaxRetries int
+	BaseDelay  time.Duration
+	MaxDelay   time.Duration
+}
 
 // Option configures a Client.
 type Option func(*Client)
@@ -86,14 +96,43 @@ func WithUserAgent(ua string) Option {
 	}
 }
 
+// WithRetry enables retry handling according to policy for idempotent requests.
+func WithRetry(policy RetryPolicy) Option {
+	return func(c *Client) {
+		if policy.MaxRetries < 0 {
+			policy.MaxRetries = 0
+		}
+		if policy.BaseDelay <= 0 && policy.MaxRetries > 0 {
+			policy.BaseDelay = 100 * time.Millisecond
+		}
+		if policy.MaxDelay <= 0 && policy.MaxRetries > 0 {
+			policy.MaxDelay = 5 * time.Second
+		}
+		c.retryPolicy = policy
+	}
+}
+
+// WithStreamIdleTimeout overrides the per-line idle timeout applied while reading NDJSON
+// responses in SearchStream (default 60s; 0 disables idle timeout).
+func WithStreamIdleTimeout(d time.Duration) Option {
+	return func(c *Client) {
+		if d < 0 {
+			d = 0
+		}
+		c.streamIdleTimeout = d
+	}
+}
+
 // Client talks to a BookRoom or community provider HTTP API.
 type Client struct {
-	baseURL       string
-	httpClient    *http.Client
-	token         string
-	tokenProvider func(context.Context) (string, error)
-	headers       http.Header
-	userAgent     string
+	baseURL           string
+	httpClient        *http.Client
+	token             string
+	tokenProvider     func(context.Context) (string, error)
+	headers           http.Header
+	userAgent         string
+	retryPolicy       RetryPolicy
+	streamIdleTimeout time.Duration
 }
 
 // New constructs a Client targeting baseURL (e.g. "https://books.example.com").
@@ -109,8 +148,9 @@ func New(baseURL string, opts ...Option) (*Client, error) {
 
 	transport := defaultTransport()
 	c := &Client{
-		baseURL:   trimmed,
-		userAgent: "bookroom-sdk/0.3",
+		baseURL:           trimmed,
+		userAgent:         defaultUserAgent,
+		streamIdleTimeout: defaultStreamIdleTimeout,
 	}
 	c.httpClient = &http.Client{
 		Transport:     transport,
@@ -152,7 +192,7 @@ func (c *Client) Health(ctx context.Context) error {
 	ctx, cancel := withDefaultTimeout(ctx)
 	defer cancel()
 
-	resp, err := c.do(ctx, http.MethodGet, "/healthz", nil, nil, "application/json")
+	resp, err := c.doWithRetry(ctx, http.MethodGet, "/healthz", nil, nil, "application/json")
 	if err != nil {
 		return err
 	}
@@ -188,12 +228,14 @@ func (c *Client) Search(ctx context.Context, q protocol.SearchBooksQuery) (proto
 	return out, err
 }
 
-// SearchStream executes GET /api/v1/books?stream=1 with NDJSON negotiation, falling back
-// cleanly to standard JSON BookPage responses when the server does not stream.
+// SearchStream executes GET /api/v1/books?stream=1 with NDJSON negotiation.
+// If the server responds with standard JSON (e.g. BookRoom primary library, which does not
+// implement NDJSON streaming), SearchStream decodes and returns BookPage directly without
+// fabricating synthetic StreamFrames.
 func (c *Client) SearchStream(ctx context.Context, q protocol.SearchBooksQuery, onFrame func(protocol.StreamFrame) error) (protocol.BookPage, error) {
 	params := SearchQueryParams(q, true)
 
-	resp, err := c.do(ctx, http.MethodGet, "/api/v1/books", params, nil, ndjson.MediaType+", application/json;q=0.9")
+	resp, err := c.doWithRetry(ctx, http.MethodGet, "/api/v1/books", params, nil, ndjson.MediaType+", application/json;q=0.9")
 	if err != nil {
 		return protocol.BookPage{}, err
 	}
@@ -203,39 +245,10 @@ func (c *Client) SearchStream(ctx context.Context, q protocol.SearchBooksQuery, 
 		return protocol.BookPage{}, decodeProblem(resp)
 	}
 
-	ct := resp.Header.Get("Content-Type")
-	ctLower := strings.ToLower(ct)
-	if !strings.Contains(ctLower, ndjson.MediaType) && !strings.Contains(ctLower, "application/ndjson") {
+	if !isNDJSONContentType(resp.Header.Get("Content-Type")) {
 		var page protocol.BookPage
 		if err := decodeJSONResponse(resp, "BookPage", &page); err != nil {
 			return protocol.BookPage{}, err
-		}
-		if onFrame != nil {
-			one := 1
-			if err := onFrame(protocol.StreamFrame{
-				Type:         protocol.FrameBatch,
-				Phase:        "fast",
-				SourcesDone:  &one,
-				SourcesTotal: &one,
-				Items:        page.Items,
-			}); err != nil {
-				return protocol.BookPage{}, err
-			}
-			total := page.Total
-			if total == 0 && len(page.Items) > 0 {
-				total = len(page.Items)
-			}
-			var zero64 int64
-			if err := onFrame(protocol.StreamFrame{
-				Type:         protocol.FrameDone,
-				SourcesDone:  &one,
-				SourcesTotal: &one,
-				TotalItems:   &total,
-				ElapsedMs:    &zero64,
-				NextCursor:   page.NextCursor,
-			}); err != nil {
-				return protocol.BookPage{}, err
-			}
 		}
 		return page, nil
 	}
@@ -251,7 +264,9 @@ func (c *Client) SearchStream(ctx context.Context, q protocol.SearchBooksQuery, 
 		errMsg      string
 	)
 
-	streamErr := ndjson.ReadStream(ctx, resp.Body, func(frame protocol.StreamFrame) error {
+	streamErr := ndjson.ReadStreamWithOptions(ctx, resp.Body, ndjson.ReadStreamOptions{
+		IdleTimeout: c.streamIdleTimeout,
+	}, func(frame protocol.StreamFrame) error {
 		switch frame.Type {
 		case protocol.FrameBatch:
 			accumulated = append(accumulated, frame.Items...)
@@ -297,21 +312,11 @@ func (c *Client) SearchStream(ctx context.Context, q protocol.SearchBooksQuery, 
 	}
 
 	if sawError {
-		if errCode == "" {
-			errCode = protocol.ProblemCodeUpstreamError
-		}
+		prob := protocol.ProblemForCode(errCode, errMsg, "")
 		if errMsg == "" {
-			errMsg = "search stream error"
+			prob.Detail = "search stream error"
 		}
-		status, retryable := protocol.ProblemStatusForCode(errCode)
-		return page, protocol.Problem{
-			Type:      "urn:bookroom:problem:" + errCode,
-			Title:     http.StatusText(status),
-			Status:    status,
-			Code:      errCode,
-			Detail:    errMsg,
-			Retryable: retryable,
-		}
+		return page, prob
 	}
 	if !sawDone {
 		return page, ErrStreamInterrupted
@@ -408,7 +413,7 @@ func (c *Client) getJSON(ctx context.Context, path string, query url.Values, dst
 	ctx, cancel := withDefaultTimeout(ctx)
 	defer cancel()
 
-	resp, err := c.do(ctx, http.MethodGet, path, query, nil, "application/json")
+	resp, err := c.doWithRetry(ctx, http.MethodGet, path, query, nil, "application/json")
 	if err != nil {
 		return err
 	}
@@ -456,6 +461,19 @@ func isJSONContentType(raw string) bool {
 	}
 	mt = strings.ToLower(strings.TrimSpace(mt))
 	return mt == "application/json" || strings.HasSuffix(mt, "+json")
+}
+
+func isNDJSONContentType(raw string) bool {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return false
+	}
+	mt, _, err := mime.ParseMediaType(trimmed)
+	if err != nil {
+		return false
+	}
+	mt = strings.ToLower(strings.TrimSpace(mt))
+	return mt == ndjson.MediaType || mt == "application/ndjson"
 }
 
 func decodeJSONResponse(resp *http.Response, label string, dst any) error {
@@ -538,6 +556,115 @@ func effectivePort(u *url.URL) string {
 	return ""
 }
 
+func (c *Client) doWithRetry(ctx context.Context, method, path string, query url.Values, body io.Reader, accept string) (*http.Response, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	maxRetries := c.retryPolicy.MaxRetries
+	if maxRetries <= 0 || body != nil || !isIdempotentMethod(method) {
+		return c.do(ctx, method, path, query, body, accept)
+	}
+
+	for attempt := 0; ; attempt++ {
+		resp, err := c.do(ctx, method, path, query, nil, accept)
+		if err != nil {
+			if attempt >= maxRetries || ctx.Err() != nil || !isRetryableTransportErr(err) {
+				return nil, err
+			}
+			delay := c.computeRetryDelay(attempt, nil)
+			if sleepErr := sleepWithContext(ctx, delay); sleepErr != nil {
+				return nil, sleepErr
+			}
+			continue
+		}
+		if resp.StatusCode < 400 || attempt >= maxRetries || !shouldRetryResponse(resp) {
+			return resp, nil
+		}
+		delay := c.computeRetryDelay(attempt, resp)
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 16*1024))
+		resp.Body.Close()
+		if sleepErr := sleepWithContext(ctx, delay); sleepErr != nil {
+			return nil, sleepErr
+		}
+	}
+}
+
+func isIdempotentMethod(method string) bool {
+	return method == http.MethodGet || method == http.MethodHead || method == http.MethodOptions
+}
+
+func isRetryableTransportErr(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	return true
+}
+
+func shouldRetryResponse(resp *http.Response) bool {
+	switch resp.StatusCode {
+	case http.StatusTooManyRequests, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+		return true
+	default:
+		return false
+	}
+}
+
+func (c *Client) computeRetryDelay(attempt int, resp *http.Response) time.Duration {
+	base := c.retryPolicy.BaseDelay
+	if base <= 0 {
+		base = 100 * time.Millisecond
+	}
+	maxD := c.retryPolicy.MaxDelay
+	if maxD <= 0 {
+		maxD = 5 * time.Second
+	}
+	if resp != nil {
+		if sec, ok := parseRetryAfterHeader(resp.Header.Get("Retry-After")); ok {
+			d := time.Duration(sec) * time.Second
+			if d > maxD {
+				return maxD
+			}
+			return d
+		}
+	}
+	delay := base << min(attempt, 10)
+	if delay > maxD || delay <= 0 {
+		return maxD
+	}
+	return delay
+}
+
+func sleepWithContext(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return ctx.Err()
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
+}
+
+func parseRetryAfterHeader(raw string) (int, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return 0, false
+	}
+	if sec, err := strconv.Atoi(s); err == nil && sec > 0 {
+		return sec, true
+	}
+	if ts, err := http.ParseTime(s); err == nil {
+		sec := int(time.Until(ts).Seconds())
+		if sec > 0 {
+			return sec, true
+		}
+	}
+	return 0, false
+}
+
 func (c *Client) do(ctx context.Context, method, path string, query url.Values, body io.Reader, accept string) (*http.Response, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -595,6 +722,17 @@ func decodeProblem(resp *http.Response) error {
 			if p.Type == "" {
 				p.Type = "about:blank"
 			}
+			var rawFields map[string]any
+			if err := json.Unmarshal(bodyBytes, &rawFields); err == nil {
+				if _, hasRetryable := rawFields["retryable"]; !hasRetryable {
+					p.Retryable = inferRetryable(p.Status, p.Code)
+				}
+			}
+			if p.RetryAfterSeconds == nil {
+				if sec, ok := parseRetryAfterHeader(resp.Header.Get("Retry-After")); ok {
+					p.RetryAfterSeconds = &sec
+				}
+			}
 			return p
 		}
 	}
@@ -602,10 +740,30 @@ func decodeProblem(resp *http.Response) error {
 	if detail == "" {
 		detail = resp.Status
 	}
+	var ra *int
+	if sec, ok := parseRetryAfterHeader(resp.Header.Get("Retry-After")); ok {
+		ra = &sec
+	}
 	return protocol.Problem{
-		Type:   "about:blank",
-		Title:  http.StatusText(resp.StatusCode),
-		Status: resp.StatusCode,
-		Detail: detail,
+		Type:              "about:blank",
+		Title:             http.StatusText(resp.StatusCode),
+		Status:            resp.StatusCode,
+		Detail:            detail,
+		Retryable:         inferRetryable(resp.StatusCode, ""),
+		RetryAfterSeconds: ra,
+	}
+}
+
+func inferRetryable(status int, code string) bool {
+	if code != "" {
+		if _, r := protocol.ProblemStatusForCode(code); r {
+			return true
+		}
+	}
+	switch status {
+	case http.StatusTooManyRequests, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+		return true
+	default:
+		return false
 	}
 }

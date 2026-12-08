@@ -106,28 +106,58 @@ const (
 
 // Canonical RFC 9457 machine-readable error codes.
 const (
-	ProblemCodeBadRequest        = "bad_request"
-	ProblemCodeValidationFailed  = "validation_failed"
-	ProblemCodeUnauthorized      = "unauthorized"
-	ProblemCodeForbidden         = "forbidden"
-	ProblemCodeNotFound          = "not_found"
-	ProblemCodeConflict          = "conflict"
-	ProblemCodeTooLarge          = "too_large"
-	ProblemCodeUnsupportedMedia  = "unsupported_media_type"
-	ProblemCodeTimeout           = "timeout"
-	ProblemCodeRateLimited       = "rate_limited"
-	ProblemCodeFloodWait         = "flood_wait"
-	ProblemCodeQuotaExhausted    = "quota_exhausted"
-	ProblemCodeAuthRequired      = "auth_required"
-	ProblemCodeSessionExpired    = "session_expired"
-	ProblemCodeChallengeRequired = "challenge_required"
-	ProblemCodeUpstreamError     = "upstream_error"
-	ProblemCodeSSRFBlocked       = "ssrf_blocked"
-	ProblemCodeSourceDisabled    = "source_disabled"
-	ProblemCodeSourceNotReady    = "source_not_ready"
-	ProblemCodeNotImplemented    = "not_implemented"
-	ProblemCodeInternalError     = "internal_error"
+	ProblemCodeBadRequest                   = "bad_request"
+	ProblemCodeValidationFailed             = "validation_failed"
+	ProblemCodeUnauthorized                 = "unauthorized"
+	ProblemCodeForbidden                    = "forbidden"
+	ProblemCodeNotFound                     = "not_found"
+	ProblemCodeConflict                     = "conflict"
+	ProblemCodeIdempotencyConflict          = "idempotency_conflict"
+	ProblemCodeTooLarge                     = "too_large"
+	ProblemCodeUnsupportedMedia             = "unsupported_media_type"
+	ProblemCodeTimeout                      = "timeout"
+	ProblemCodeRateLimited                  = "rate_limited"
+	ProblemCodeFloodWait                    = "flood_wait"
+	ProblemCodeQuotaExhausted               = "quota_exhausted"
+	ProblemCodeAuthRequired                 = "auth_required"
+	ProblemCodeSessionExpired               = "session_expired"
+	ProblemCodeChallengeRequired            = "challenge_required"
+	ProblemCodeUnsupportedBrowserCapability = "unsupported_browser_capability"
+	ProblemCodeUpstreamError                = "upstream_error"
+	ProblemCodeSSRFBlocked                  = "ssrf_blocked"
+	ProblemCodeArchiveEncrypted             = "archive_encrypted"
+	ProblemCodeArchiveNoBook                = "archive_no_book"
+	ProblemCodeArchiveBomb                  = "archive_bomb"
+	ProblemCodeSourceDisabled               = "source_disabled"
+	ProblemCodeSourceNotReady               = "source_not_ready"
+	ProblemCodeCheckTaskRunning             = "check_task_running"
+	ProblemCodeScriptFailed                 = "script_failed"
+	ProblemCodePartialAborted               = "partial_aborted"
+	ProblemCodeCanceled                     = "canceled"
+	ProblemCodeNotScheduled                 = "not_scheduled"
+	ProblemCodeNotImplemented               = "not_implemented"
+	ProblemCodeInternalError                = "internal_error"
 )
+
+// IsValidProblemCode reports whether raw matches one of the canonical ProblemCode values.
+func IsValidProblemCode(raw string) bool {
+	switch raw {
+	case ProblemCodeBadRequest, ProblemCodeValidationFailed, ProblemCodeUnauthorized,
+		ProblemCodeForbidden, ProblemCodeNotFound, ProblemCodeConflict,
+		ProblemCodeIdempotencyConflict, ProblemCodeTooLarge, ProblemCodeUnsupportedMedia,
+		ProblemCodeTimeout, ProblemCodeRateLimited, ProblemCodeFloodWait,
+		ProblemCodeQuotaExhausted, ProblemCodeAuthRequired, ProblemCodeSessionExpired,
+		ProblemCodeChallengeRequired, ProblemCodeUnsupportedBrowserCapability,
+		ProblemCodeUpstreamError, ProblemCodeSSRFBlocked, ProblemCodeArchiveEncrypted,
+		ProblemCodeArchiveNoBook, ProblemCodeArchiveBomb, ProblemCodeSourceDisabled,
+		ProblemCodeSourceNotReady, ProblemCodeCheckTaskRunning, ProblemCodeScriptFailed,
+		ProblemCodePartialAborted, ProblemCodeCanceled, ProblemCodeNotScheduled,
+		ProblemCodeNotImplemented, ProblemCodeInternalError:
+		return true
+	default:
+		return false
+	}
+}
 
 // Canonical ChallengeKind values for human-in-the-loop gates.
 const (
@@ -146,12 +176,28 @@ type BookSourceLabel struct {
 	Name string `json:"name,omitempty"`
 }
 
-// BookState mirrors optional per-user shelf/reading state in BookRoom responses.
+// BookState represents per-user work-level shelf, reading status, and recent reading position.
+// Note: search aggregators may only populate Shelf.
 type BookState struct {
 	Shelf         *string   `json:"shelf,omitempty"`
 	ReadingStatus *string   `json:"readingStatus,omitempty"`
 	Progress      []float64 `json:"progress,omitempty"`
 	LastReadAt    string    `json:"lastReadAt,omitempty"`
+	LastReadHash  string    `json:"lastReadHash,omitempty"`
+}
+
+// BookFile represents a physical file belonging to a BookRoom library work.
+type BookFile struct {
+	Hash             string     `json:"hash"`
+	Format           BookFormat `json:"format"`
+	Size             int64      `json:"size"`
+	PageCount        *int       `json:"pageCount,omitempty"`
+	OriginalFilename string     `json:"originalFilename,omitempty"`
+	IsPrimary        bool       `json:"isPrimary"`
+	IsPinned         bool       `json:"isPinned"`
+	AddedAt          time.Time  `json:"addedAt"`
+	Progress         []float64  `json:"progress,omitempty"`
+	LastReadAt       *time.Time `json:"lastReadAt,omitempty"`
 }
 
 // QuotaInfo communicates credit cost and remaining quota for account-backed sources.
@@ -174,14 +220,20 @@ type WebnovelInfo struct {
 }
 
 // Book is the canonical wire representation of a book or grouped search work.
+//
+// Hash is a service-scoped item handle (`^[A-Za-z0-9_-]{8,64}$`): 32-char lowercase hex
+// partialMD5 in BookRoom, or an opaque candidate ID such as `a_<16hex>` in search aggregators.
+// Cross-service physical file matching MUST use VerifiedPartialMD5, never Hash.
 type Book struct {
 	Hash               string           `json:"hash"`
+	WorkID             string           `json:"workId,omitempty"`
 	WorkKey            string           `json:"workKey,omitempty"`
 	Title              string           `json:"title"`
 	Authors            []string         `json:"authors"`
 	Format             BookFormat       `json:"format"`
 	Size               int64            `json:"size"`
 	OriginalFilename   string           `json:"originalFilename,omitempty"`
+	Files              []BookFile       `json:"files,omitempty"`
 	HasCover           bool             `json:"hasCover"`
 	ISBN               string           `json:"isbn,omitempty"`
 	Description        string           `json:"description,omitempty"`
@@ -339,8 +391,9 @@ func (p Problem) Error() string {
 	return fmt.Sprintf("HTTP %d", p.Status)
 }
 
-// ProblemStatusForCode maps a canonical BookRoom ProblemCode to its standard HTTP status
-// and default retryable flag.
+// ProblemStatusForCode maps a BookRoom ProblemCode to its standard HTTP status
+// and default retryable flag. Unknown codes default to 502 Bad Gateway (retryable=false)
+// without altering the caller's code value.
 func ProblemStatusForCode(code string) (status int, retryable bool) {
 	switch code {
 	case ProblemCodeBadRequest, ProblemCodeValidationFailed:
@@ -351,28 +404,55 @@ func ProblemStatusForCode(code string) (status int, retryable bool) {
 		return http.StatusForbidden, false
 	case ProblemCodeNotFound:
 		return http.StatusNotFound, false
-	case ProblemCodeConflict:
+	case ProblemCodeConflict, ProblemCodeIdempotencyConflict, ProblemCodeCheckTaskRunning:
 		return http.StatusConflict, false
 	case ProblemCodeTooLarge:
 		return http.StatusRequestEntityTooLarge, false
 	case ProblemCodeUnsupportedMedia:
 		return http.StatusUnsupportedMediaType, false
-	case ProblemCodeSessionExpired, ProblemCodeChallengeRequired, ProblemCodeSSRFBlocked:
+	case ProblemCodeSessionExpired, ProblemCodeChallengeRequired, ProblemCodeSSRFBlocked,
+		ProblemCodeArchiveEncrypted, ProblemCodeArchiveNoBook, ProblemCodeArchiveBomb,
+		ProblemCodeScriptFailed, ProblemCodeUnsupportedBrowserCapability:
 		return http.StatusUnprocessableEntity, false
 	case ProblemCodeRateLimited, ProblemCodeFloodWait, ProblemCodeQuotaExhausted:
 		return http.StatusTooManyRequests, true
+	case ProblemCodeCanceled:
+		return 499, false
 	case ProblemCodeInternalError:
 		return http.StatusInternalServerError, false
 	case ProblemCodeNotImplemented:
 		return http.StatusNotImplemented, false
-	case ProblemCodeSourceDisabled, ProblemCodeSourceNotReady:
+	case ProblemCodeSourceDisabled, ProblemCodeSourceNotReady, ProblemCodeNotScheduled:
 		return http.StatusServiceUnavailable, false
 	case ProblemCodeTimeout:
 		return http.StatusGatewayTimeout, true
-	case ProblemCodeUpstreamError:
+	case ProblemCodeUpstreamError, ProblemCodePartialAborted:
 		return http.StatusBadGateway, true
 	default:
 		return http.StatusBadGateway, false
+	}
+}
+
+// ProblemForCode constructs a canonical RFC 9457 Problem for code while preserving unknown
+// non-empty codes verbatim instead of overwriting them.
+func ProblemForCode(code, detail, instance string) Problem {
+	trimmed := strings.TrimSpace(code)
+	if trimmed == "" {
+		trimmed = ProblemCodeUpstreamError
+	}
+	status, retryable := ProblemStatusForCode(trimmed)
+	title := http.StatusText(status)
+	if title == "" {
+		title = trimmed
+	}
+	return Problem{
+		Type:      "urn:bookroom:problem:" + trimmed,
+		Title:     title,
+		Status:    status,
+		Code:      trimmed,
+		Detail:    detail,
+		Instance:  instance,
+		Retryable: retryable,
 	}
 }
 

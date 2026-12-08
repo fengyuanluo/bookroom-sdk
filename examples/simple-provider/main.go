@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"os"
@@ -10,26 +11,44 @@ import (
 	"github.com/fengyuanluo/bookroom-sdk/explore"
 	"github.com/fengyuanluo/bookroom-sdk/protocol"
 	"github.com/fengyuanluo/bookroom-sdk/provider"
-	"github.com/fengyuanluo/bookroom-sdk/relevance"
 )
 
-type demoProvider struct{ books []protocol.Book }
+type demoPlugin struct {
+	books []protocol.Book
+}
 
-func (d *demoProvider) ListSources(context.Context) (protocol.SubSourceListResponse, error) {
-	return protocol.SubSourceListResponse{
-		Items: []protocol.SubSource{{ID: "demo", Name: "Demo Library", Kind: protocol.SubSourceKindCatalog, Enabled: true, SupportsSearch: true, SupportsExplore: true}},
-		Total: 1,
+func (d *demoPlugin) Descriptor() protocol.SubSource {
+	return protocol.SubSource{
+		ID:          "demo",
+		Name:        "Demo Library",
+		Group:       "Examples",
+		Kind:        protocol.SubSourceKindCatalog,
+		Enabled:     true,
+		Description: "Turnkey community BookRoom provider example",
+		Formats:     []string{"TXT"},
+	}
+}
+
+func (d *demoPlugin) Search(_ context.Context, _ provider.SearchQuery) (provider.PluginSearchResult, error) {
+	// WorkKey, SourceID/SourceName, Score, and MatchTier are computed automatically by the SDK.
+	return provider.PluginSearchResult{
+		Items: d.books,
+		Total: len(d.books),
 	}, nil
 }
 
-func (d *demoProvider) SearchBooks(_ context.Context, q protocol.SearchBooksQuery) (protocol.BookPage, error) {
-	ranked := relevance.Rank(q.Q, d.books, func(b protocol.Book) relevance.Candidate {
-		return relevance.Candidate{Title: b.Title, Authors: b.Authors, Tier: string(b.Tier), HasCover: b.HasCover}
-	})
-	return protocol.BookPage{Items: ranked, Total: len(ranked)}, nil
+func (d *demoPlugin) Download(_ context.Context, id, _ string, w http.ResponseWriter) error {
+	for _, b := range d.books {
+		if b.Hash == id {
+			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+			_, err := fmt.Fprintf(w, "Book %s (%s) sample content\n", b.Title, id)
+			return err
+		}
+	}
+	return fmt.Errorf("%w: %s", provider.ErrNotFound, id)
 }
 
-func (d *demoProvider) GetBookDetail(_ context.Context, id string) (protocol.Book, error) {
+func (d *demoPlugin) BookDetail(_ context.Context, id string) (protocol.Book, error) {
 	for _, b := range d.books {
 		if b.Hash == id {
 			return b, nil
@@ -38,23 +57,33 @@ func (d *demoProvider) GetBookDetail(_ context.Context, id string) (protocol.Boo
 	return protocol.Book{}, fmt.Errorf("%w: %s", provider.ErrNotFound, id)
 }
 
-func (d *demoProvider) GetBookFile(_ context.Context, id, _ string) (provider.FileAsset, error) {
-	return provider.FileAsset{Data: []byte("Book " + id + " sample content\n"), Filename: id + ".txt", ContentType: "text/plain; charset=utf-8"}, nil
-}
-
-func (d *demoProvider) GetExploreCatalog(context.Context) (protocol.ExploreCatalogResponse, error) {
+func (d *demoPlugin) ExploreCatalog(context.Context) (protocol.ExploreCatalogResponse, error) {
 	raw, _ := explore.ParseKinds("Featured::/featured/{{page}}&&Sci-Fi::/scifi/{{page}}")
 	kinds := explore.ToProtocolKinds("demo", raw, nil, nil)
-	return protocol.ExploreCatalogResponse{ProtocolVersion: protocol.ProtocolVersion, Mode: protocol.ExploreModePassthrough, Sources: []protocol.ExploreSource{{ID: "demo", Name: "Demo Library", Kind: protocol.SubSourceKindCatalog, HasKinds: true, Kinds: kinds}}}, nil
+	return protocol.ExploreCatalogResponse{
+		ProtocolVersion: protocol.ProtocolVersion,
+		Mode:            protocol.ExploreModePassthrough,
+		Sources: []protocol.ExploreSource{{
+			ID:       "demo",
+			Name:     "Demo Library",
+			Kind:     protocol.SubSourceKindCatalog,
+			HasKinds: true,
+			Kinds:    kinds,
+		}},
+	}, nil
 }
 
-func (d *demoProvider) GetExploreKinds(_ context.Context, sourceID string) (protocol.ExploreKindsResponse, error) {
+func (d *demoPlugin) ExploreKinds(_ context.Context, sourceID string, _ bool) (protocol.ExploreKindsResponse, error) {
 	raw, _ := explore.ParseKinds("Featured::/featured/{{page}}&&Sci-Fi::/scifi/{{page}}")
-	return protocol.ExploreKindsResponse{SourceID: sourceID, SourceName: "Demo Library", Kinds: explore.ToProtocolKinds(sourceID, raw, nil, nil)}, nil
+	return protocol.ExploreKindsResponse{
+		SourceID:   sourceID,
+		SourceName: "Demo Library",
+		Kinds:      explore.ToProtocolKinds(sourceID, raw, nil, nil),
+	}, nil
 }
 
-func (d *demoProvider) ExploreBooks(_ context.Context, _ protocol.ExploreBooksQuery) (protocol.BookPage, error) {
-	return protocol.BookPage{Items: d.books, Total: len(d.books)}, nil
+func (d *demoPlugin) ExploreBooks(_ context.Context, _ protocol.ExploreBooksQuery) (provider.PluginSearchResult, error) {
+	return provider.PluginSearchResult{Items: d.books, Total: len(d.books)}, nil
 }
 
 func main() {
@@ -62,7 +91,32 @@ func main() {
 	if v := os.Getenv("ADDR"); v != "" {
 		addr = v
 	}
-	srv := &demoProvider{books: []protocol.Book{{Hash: "a_demo00000001", Title: "三体", Authors: []string{"刘慈欣"}, Format: protocol.BookFormatTXT, Size: 29, WorkType: protocol.WorkTypePublished, Tier: protocol.TierFile, SourceID: "demo", SourceName: "Demo Library"}}}
+
+	authCfg := provider.AuthConfig{Mode: provider.AuthModePublic}
+	if tok := os.Getenv("PROVIDER_TOKEN"); tok != "" {
+		authCfg = provider.AuthConfig{
+			Mode:        provider.AuthModeToken,
+			AccessToken: tok,
+		}
+	}
+
+	plugin := &demoPlugin{
+		books: []protocol.Book{{
+			Hash:     "a_demo00000001",
+			Title:    "三体",
+			Authors:  []string{"刘慈欣"},
+			Format:   protocol.BookFormatTXT,
+			Size:     29,
+			WorkType: protocol.WorkTypePublished,
+			Tier:     protocol.TierFile,
+		}},
+	}
+	handler := provider.MustNewPluginHandler(
+		plugin,
+		provider.WithDefaultCORS(),
+		provider.WithAuthConfig(authCfg),
+	)
+	_ = io.Discard
 	log.Printf("listening on %s", addr)
-	log.Fatal(http.ListenAndServe(addr, provider.NewHandler(srv, provider.WithDefaultCORS())))
+	log.Fatal(http.ListenAndServe(addr, handler))
 }

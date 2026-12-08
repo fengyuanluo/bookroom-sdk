@@ -4,6 +4,7 @@ package provider
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/subtle"
 	"encoding/json"
@@ -14,6 +15,7 @@ import (
 	"net/http"
 	"path/filepath"
 	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -22,6 +24,8 @@ import (
 	"github.com/fengyuanluo/bookroom-sdk/protocol"
 	"github.com/fengyuanluo/bookroom-sdk/relevance"
 )
+
+const defaultProviderVersion = "0.4.0"
 
 // Sentinel errors providers can wrap or return for deterministic HTTP Problem mapping.
 var (
@@ -111,6 +115,7 @@ type config struct {
 	authFn      func(*http.Request) error
 	corsOrigin  string
 	errorMapper func(error) protocol.Problem
+	cfgErr      error
 }
 
 // Option configures NewHandler.
@@ -179,8 +184,14 @@ type server struct {
 
 // NewHandler builds a standard library http.Handler mounting BookRoom's search,
 // library, streaming NDJSON, and explore endpoints from the interfaces implemented by impl.
+// Prefer NewPluginHandler / MustNewPluginHandler or MustNewHandler for compile-time / startup validation.
 func NewHandler(impl any, opts ...Option) http.Handler {
-	cfg := config{version: "0.3.0"}
+	if sp, ok := impl.(SourcePlugin); ok {
+		if h, err := NewPluginHandler(sp, opts...); err == nil {
+			return h
+		}
+	}
+	cfg := config{version: defaultProviderVersion}
 	for _, opt := range opts {
 		if opt != nil {
 			opt(&cfg)
@@ -188,6 +199,69 @@ func NewHandler(impl any, opts ...Option) http.Handler {
 	}
 
 	s := &server{impl: impl, cfg: cfg}
+	return s.buildMux()
+}
+
+// MustNewHandler validates impl and opts at startup and panics if impl is nil,
+// implements none of the provider interfaces, or has invalid option configuration.
+func MustNewHandler(impl any, opts ...Option) http.Handler {
+	if impl == nil {
+		panic("provider: MustNewHandler requires non-nil implementation")
+	}
+	if sp, ok := impl.(SourcePlugin); ok {
+		return MustNewPluginHandler(sp, opts...)
+	}
+	cfg := config{version: defaultProviderVersion}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+	if cfg.cfgErr != nil {
+		panic(cfg.cfgErr)
+	}
+	if !implementsAnyProviderInterface(impl) {
+		panic(fmt.Sprintf("provider: %T implements no BookRoom provider interface (check method signatures or use SourcePlugin)", impl))
+	}
+	s := &server{impl: impl, cfg: cfg}
+	return s.buildMux()
+}
+
+func implementsAnyProviderInterface(impl any) bool {
+	if _, ok := impl.(SourceLister); ok {
+		return true
+	}
+	if _, ok := impl.(BookSearcher); ok {
+		return true
+	}
+	if _, ok := impl.(StreamBookSearcher); ok {
+		return true
+	}
+	if _, ok := impl.(ExploreProvider); ok {
+		return true
+	}
+	if _, ok := impl.(ExploreKindsRefresher); ok {
+		return true
+	}
+	if _, ok := impl.(ExploreActionHandler); ok {
+		return true
+	}
+	if _, ok := impl.(BookDetailProvider); ok {
+		return true
+	}
+	if _, ok := impl.(BookSourcesProvider); ok {
+		return true
+	}
+	if _, ok := impl.(BookCoverProvider); ok {
+		return true
+	}
+	if _, ok := impl.(BookFileProvider); ok {
+		return true
+	}
+	return false
+}
+
+func (s *server) buildMux() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", s.handleHealth)
 	mux.HandleFunc("GET /api/v1/sources", s.handleListSources)
@@ -239,7 +313,17 @@ func (s *server) wrap(next http.Handler) http.Handler {
 	})
 }
 
-func (s *server) handleHealth(w http.ResponseWriter, _ *http.Request) {
+func (s *server) handleHealth(w http.ResponseWriter, r *http.Request) {
+	if hp, ok := s.impl.(HealthPlugin); ok {
+		if err := hp.Health(r.Context()); err != nil {
+			p := s.toProblem(r, err)
+			if p.Status < 500 {
+				p = protocol.ProblemForCode(protocol.ProblemCodeSourceNotReady, err.Error(), r.URL.Path)
+			}
+			protocol.WriteProblem(w, p)
+			return
+		}
+	}
 	writeJSON(w, http.StatusOK, map[string]string{
 		"status":  "ok",
 		"version": s.cfg.version,
@@ -406,7 +490,8 @@ func (s *server) handleGetBookFile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	fp, implemented := s.impl.(BookFileProvider)
-	if !implemented {
+	pa, isPlugin := s.impl.(*pluginAdapter)
+	if !implemented && !isPlugin {
 		s.writeNotImplemented(w, r, "book file download not implemented")
 		return
 	}
@@ -429,6 +514,13 @@ func (s *server) handleGetBookFile(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		format = string(parsedFmt)
+	}
+
+	if isPlugin {
+		if err := pa.serveBookFile(w, r, id, format); err != nil {
+			s.writeError(w, r, err)
+		}
+		return
 	}
 
 	asset, err := fp.GetBookFile(r.Context(), id, format)
@@ -898,9 +990,14 @@ func normalizeBook(b protocol.Book) protocol.Book {
 // CandidateFromBook maps a protocol.Book into a relevance.Candidate for scoring and ranking.
 func CandidateFromBook(b protocol.Book) relevance.Candidate {
 	cached := b.Cached != nil && *b.Cached
+	tieKey := b.WorkKey
+	if tieKey == "" {
+		tieKey = b.Hash
+	}
 	return relevance.Candidate{
 		Title:           b.Title,
 		Authors:         b.Authors,
+		ISBN:            b.ISBN,
 		Description:     b.Description,
 		Tags:            b.Tags,
 		Tier:            string(b.Tier),
@@ -908,6 +1005,7 @@ func CandidateFromBook(b protocol.Book) relevance.Candidate {
 		HasCover:        b.HasCover,
 		AlternateCount:  len(b.Alternates),
 		UniqueProviders: b.UniqueSources,
+		TieBreakKey:     tieKey,
 	}
 }
 
@@ -928,8 +1026,9 @@ func FilterPrecisionBooks(q protocol.SearchBooksQuery, books []protocol.Book, op
 }
 
 // RankBooks evaluates books against q using relevance.ScoreDetail, applies precision
-// filtering when q.IsPrecisionEnabled() is true, populates unset MatchTier/Score fields,
-// and stably sorts results by descending MatchBucket then descending Score.
+// filtering when q.IsPrecisionEnabled() is true, always overwrites MatchTier/Score fields
+// to match the computed relevance, and stably sorts results by descending MatchBucket,
+// descending Score, and deterministic TieBreakKey.
 func RankBooks(q protocol.SearchBooksQuery, books []protocol.Book, opts ...relevance.Option) []protocol.Book {
 	if len(books) == 0 || strings.TrimSpace(q.Q) == "" {
 		return slices.Clone(books)
@@ -937,22 +1036,44 @@ func RankBooks(q protocol.SearchBooksQuery, books []protocol.Book, opts ...relev
 	sc := relevance.New(opts...)
 	precision := q.IsPrecisionEnabled()
 
-	filtered := make([]protocol.Book, 0, len(books))
+	type scoredBook struct {
+		book   protocol.Book
+		detail relevance.ScoreBreakdown
+		tieKey string
+	}
+	scored := make([]scoredBook, 0, len(books))
 	for _, b := range books {
-		detail := sc.ScoreDetail(q.Q, CandidateFromBook(b))
+		cand := CandidateFromBook(b)
+		detail := sc.ScoreDetail(q.Q, cand)
 		if precision && !detail.PrecisionMatch {
 			continue
 		}
-		if b.MatchTier == 0 && detail.Bucket > 0 {
-			b.MatchTier = int(detail.Bucket)
-		}
-		if b.Score == nil {
-			score := detail.Score
-			b.Score = &score
-		}
-		filtered = append(filtered, b)
+		score := detail.Score
+		b.MatchTier = int(detail.Bucket)
+		b.Score = &score
+		scored = append(scored, scoredBook{
+			book:   b,
+			detail: detail,
+			tieKey: cand.TieBreakKey,
+		})
 	}
-	return relevance.RankWithScorer(sc, q.Q, filtered, CandidateFromBook)
+	sort.SliceStable(scored, func(i, j int) bool {
+		if scored[i].detail.Bucket != scored[j].detail.Bucket {
+			return scored[i].detail.Bucket > scored[j].detail.Bucket
+		}
+		if scored[i].detail.Score != scored[j].detail.Score {
+			return scored[i].detail.Score > scored[j].detail.Score
+		}
+		if scored[i].tieKey != "" && scored[j].tieKey != "" && scored[i].tieKey != scored[j].tieKey {
+			return cmp.Compare(scored[i].tieKey, scored[j].tieKey) < 0
+		}
+		return false
+	})
+	out := make([]protocol.Book, len(scored))
+	for i := range scored {
+		out[i] = scored[i].book
+	}
+	return out
 }
 
 func writeJSON(w http.ResponseWriter, status int, body any) {
@@ -1018,25 +1139,13 @@ func collectStreamToPage(ctx context.Context, q protocol.SearchBooksQuery, ss St
 				total = &v
 			}
 		case protocol.FrameError:
-			code := f.Code
-			if code == "" {
-				code = protocol.ProblemCodeUpstreamError
+			prob := protocol.ProblemForCode(f.Code, f.Message, "")
+			if f.Message == "" {
+				prob.Detail = http.StatusText(prob.Status)
 			}
-			status, retryable := protocol.ProblemStatusForCode(code)
-			detail := f.Message
-			if detail == "" {
-				detail = http.StatusText(status)
-			}
-			return protocol.Problem{
-				Type:              "urn:bookroom:problem:" + code,
-				Title:             http.StatusText(status),
-				Status:            status,
-				Code:              code,
-				Detail:            detail,
-				Retryable:         retryable,
-				RetryAfterSeconds: f.RetryAfterSeconds,
-				ChallengeKind:     f.ChallengeKind,
-			}
+			prob.RetryAfterSeconds = f.RetryAfterSeconds
+			prob.ChallengeKind = f.ChallengeKind
+			return prob
 		}
 		return nil
 	}); err != nil {

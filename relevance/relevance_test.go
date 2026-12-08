@@ -553,3 +553,82 @@ func TestScorerMethodsBucketsAndTieStability(t *testing.T) {
 		t.Fatalf("expected stable tie order, got %+v", rankedTies)
 	}
 }
+
+func TestWave0RelevanceAuditFixes(t *testing.T) {
+	// SDK-REL-006: Built-in Traditional->Simplified folding works without external WithNormalizer.
+	trad := relevance.Candidate{Title: "《詭秘之主》", Authors: []string{"愛潛水的烏賊"}}
+	dTrad := relevance.ScoreDetail("诡秘之主", trad)
+	if dTrad.Bucket != relevance.BucketExact || dTrad.Score < 1000 {
+		t.Fatalf("expected built-in Trad->Simp exact match, got %+v", dTrad)
+	}
+
+	// SDK-WIRE-003: Candidate.ISBN exact match scores BucketExact.
+	isbnCand := relevance.Candidate{Title: "Three-Body Problem", ISBN: "978-7-5366-9293-0"}
+	dISBN := relevance.ScoreDetail("7536692935", isbnCand)
+	if dISBN.Bucket != relevance.BucketExact || !dISBN.PrecisionMatch || dISBN.Score < 1000 {
+		t.Fatalf("expected ISBN-10/ISBN-13 exact match, got %+v", dISBN)
+	}
+
+	// SDK-REL-001: Main-title-only length penalty + fixed small volume penalty.
+	// "Dune Messiah" (sequel) outranks "Dune (Vol. 2)" (volume suffix), and long subtitle does not crush main-title match.
+	messiah := relevance.ScoreDetail("Dune", relevance.Candidate{Title: "Dune Messiah"})
+	vol2 := relevance.ScoreDetail("Dune", relevance.Candidate{Title: "Dune (Vol. 2)"})
+	subLong := relevance.ScoreDetail("Harry Potter", relevance.Candidate{Title: "Harry Potter: And the Very Long Descriptive Subtitle Edition"})
+	if messiah.Score <= vol2.Score {
+		t.Fatalf("expected Dune Messiah (%v) > Dune (Vol. 2) (%v)", messiah.Score, vol2.Score)
+	}
+	if subLong.Bucket != relevance.BucketStrong || subLong.Score < 680 {
+		t.Fatalf("expected subtitle match not to suffer linear subtitle length penalty, got %+v", subLong)
+	}
+
+	// SDK-REL-002: Bidirectional spaceless CJK "<title><author>" and "<author><title>".
+	threeBody := relevance.Candidate{Title: "三体", Authors: []string{"刘慈欣"}}
+	if d := relevance.ScoreDetail("刘慈欣三体", threeBody); d.Bucket != relevance.BucketExact {
+		t.Fatalf("expected reverse spaceless <author><title> BucketExact, got %+v", d)
+	}
+	if d := relevance.ScoreDetail("三体刘慈欣", threeBody); d.Bucket != relevance.BucketExact {
+		t.Fatalf("expected spaceless <title><author> BucketExact, got %+v", d)
+	}
+	// R5: "三体刘慈欣" -> unrelated book by 刘慈欣 beats unrelated author with matching title.
+	wandering := relevance.Candidate{Title: "球状闪电", Authors: []string{"刘慈欣"}}
+	if d := relevance.ScoreDetail("三体刘慈欣", wandering); !d.PrecisionMatch || d.Bucket < relevance.BucketContains {
+		t.Fatalf("expected author in spaceless query to match PrecisionMatch, got %+v", d)
+	}
+
+	// SDK-REL-003: <=2-byte ASCII bounded-token match ("go" does NOT match "Django Book").
+	if d := relevance.ScoreDetail("go", relevance.Candidate{Title: "Django Book"}); d.Bucket != relevance.BucketNone || d.Score != 0 {
+		t.Fatalf("expected 'go' not to match 'Django Book', got %+v", d)
+	}
+	if d := relevance.ScoreDetail("go", relevance.Candidate{Title: "Go Programming"}); d.Bucket != relevance.BucketStrong {
+		t.Fatalf("expected 'go' to prefix-match 'Go Programming', got %+v", d)
+	}
+
+	// SDK-REL-004: Contextual derivative demotion — 《解析几何》 is NOT demoted.
+	if relevance.HasDerivativeMarker("解析几何") || relevance.HasDerivativeMarker("《解析几何》") {
+		t.Fatal("《解析几何》 must NOT be flagged as derivative")
+	}
+	if d := relevance.ScoreDetail("几何", relevance.Candidate{Title: "《解析几何》"}); d.IsDerivative || d.DerivativePenalty != 0 {
+		t.Fatalf("expected 《解析几何》 to have zero derivative penalty, got %+v", d)
+	}
+	for _, deriv := range []string{"三体（解析）", "三体：解析", "三体剧情解析", "微积分导读", "通关攻略"} {
+		if !relevance.HasDerivativeMarker(deriv) {
+			t.Fatalf("expected contextual derivative %q to be flagged", deriv)
+		}
+	}
+
+	// SDK-REL-005: Reverse author substring match (len >= 2).
+	if d := relevance.ScoreDetail("刘慈欣", relevance.Candidate{Title: "球状闪电", Authors: []string{"慈欣"}}); !d.PrecisionMatch || d.Bucket != relevance.BucketContains {
+		t.Fatalf("expected reverse author substring match for 慈欣 in 刘慈欣, got %+v", d)
+	}
+	if d := relevance.ScoreDetail("刘", relevance.Candidate{Title: "球状闪电", Authors: []string{"刘慈欣"}}); !d.PrecisionMatch {
+		t.Fatalf("expected forward author substring match for 刘 in 刘慈欣, got %+v", d)
+	}
+
+	// CLI-SEARCH-014: Canonical Consensus helper.
+	if got := relevance.Consensus([]string{"zlib", "ZLIB", " legado:1 ", "", "tg"}); got != 3 {
+		t.Fatalf("Consensus = %d, want 3", got)
+	}
+	if got := relevance.ConsensusBonus(3); got != 40 {
+		t.Fatalf("ConsensusBonus(3) = %v, want 40", got)
+	}
+}

@@ -882,7 +882,7 @@ func TestProviderPrecisionHelpersAndQueryRoundTrip(t *testing.T) {
 	ts := httptest.NewServer(provider.NewHandler(impl))
 	defer ts.Close()
 
-	// Health reports 0.3.0 default version.
+	// Health reports 0.4.0 default version.
 	hResp, err := http.Get(ts.URL + "/healthz")
 	if err != nil {
 		t.Fatalf("GET healthz: %v", err)
@@ -890,8 +890,8 @@ func TestProviderPrecisionHelpersAndQueryRoundTrip(t *testing.T) {
 	var hBody map[string]string
 	_ = json.NewDecoder(hResp.Body).Decode(&hBody)
 	hResp.Body.Close()
-	if hBody["version"] != "0.3.0" {
-		t.Fatalf("healthz version = %q, want 0.3.0", hBody["version"])
+	if hBody["version"] != "0.4.0" {
+		t.Fatalf("healthz version = %q, want 0.4.0", hBody["version"])
 	}
 
 	c, err := client.New(ts.URL)

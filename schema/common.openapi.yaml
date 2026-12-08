@@ -1,0 +1,469 @@
+openapi: 3.0.3
+info:
+  title: BookRoom Common Wire Contract
+  version: 0.4.0
+  description: Canonical shared component schemas synchronized across BookRoom, bookroom-search, bookroom-sdk, and BookRoom-Reader.
+paths: {}
+components:
+  schemas:
+    BookHash:
+      type: string
+      pattern: '^[0-9a-f]{32}$'
+      description: 32-character lowercase hex KOReader/Readest partial MD5 file identity.
+    WorkId:
+      type: string
+      pattern: '^wk_[0-9a-f]{32}$'
+      description: Work identifier (`wk_` followed by 32 lowercase hex characters; lexically disjoint from `BookHash`).
+    BookFormat:
+      type: string
+      enum: [EPUB, PDF, MOBI, AZW, AZW3, CBZ, CBR, FB2, FBZ, TXT, MD]
+    ReadingStatus:
+      type: string
+      enum: [unread, reading, finished, abandoned]
+    WorkType:
+      type: string
+      description: '`webnovel` (no ISBN, serialized) and `published` (has ISBN) metadata never merge.'
+      enum: [unknown, published, webnovel, comic, document]
+    CandidateTier:
+      type: string
+      description: Availability tier of a search candidate.
+      enum: [cached, file, online]
+    SourceKind:
+      type: string
+      description: Underlying upstream content kind of a search candidate.
+      enum: [text, manga, file, catalog]
+    MetadataField:
+      type: string
+      enum: [title, authors, series, seriesIndex, description, publisher, published, language, isbn, tags, cover, workType]
+    SubSourceKind:
+      type: string
+      enum: [library, catalog, legado, opds, custom]
+    SubSourceStatus:
+      type: string
+      description: Operational availability state of a sub-source.
+      enum: [active, paused, disabled, unavailable]
+    ChallengeKind:
+      type: string
+      enum:
+        - cloudflare_turnstile
+        - cloudflare_iuam
+        - captcha_image
+        - sms_code
+        - two_factor_password
+        - login_required
+        - other
+    ProblemCode:
+      type: string
+      enum:
+        - bad_request
+        - validation_failed
+        - unauthorized
+        - forbidden
+        - not_found
+        - conflict
+        - idempotency_conflict
+        - too_large
+        - unsupported_media_type
+        - timeout
+        - rate_limited
+        - flood_wait
+        - quota_exhausted
+        - auth_required
+        - session_expired
+        - challenge_required
+        - unsupported_browser_capability
+        - upstream_error
+        - ssrf_blocked
+        - archive_encrypted
+        - archive_no_book
+        - archive_bomb
+        - source_disabled
+        - source_not_ready
+        - check_task_running
+        - script_failed
+        - partial_aborted
+        - canceled
+        - not_scheduled
+        - not_implemented
+        - internal_error
+    BookFile:
+      type: object
+      description: One physical file belonging to a work.
+      required: [hash, format, size, isPrimary, isPinned, addedAt]
+      properties:
+        hash: {$ref: '#/components/schemas/BookHash'}
+        format: {$ref: '#/components/schemas/BookFormat'}
+        size: {type: integer, format: int64}
+        pageCount: {type: integer}
+        originalFilename: {type: string}
+        isPrimary: {type: boolean, description: True when this file is the effective primary file of the work.}
+        isPinned: {type: boolean, description: True when an admin explicitly pinned this file as primary.}
+        addedAt: {type: string, format: date-time}
+        progress:
+          type: array
+          description: Current user's `[current, total]` reading position on this specific file.
+          items: {type: number}
+        lastReadAt: {type: string, format: date-time, description: Pure reading timestamp of this file.}
+    BookSourceLabel:
+      type: object
+      description: Sub-source label returned by a search aggregator or community provider.
+      properties:
+        id: {type: string}
+        name: {type: string}
+    QuotaInfo:
+      type: object
+      description: Download quota metadata for an account-backed external source candidate.
+      properties:
+        cost: {type: integer}
+        remaining: {type: integer}
+        limit: {type: integer}
+        resetAt: {type: string, format: date-time}
+        label: {type: string}
+    WebnovelInfo:
+      type: object
+      properties:
+        wordCount: {type: integer, format: int64}
+        chapterCount: {type: integer}
+        status: {type: string, enum: [ongoing, completed]}
+        latestChapter: {type: string}
+        latestUpdate: {type: string}
+        sourceUrl: {type: string}
+    BookState:
+      type: object
+      description: Current user's work-level shelf, reading status, and most recent reading position (`lastReadHash` identifies which file of the work produced `progress` and `lastReadAt`).
+      properties:
+        shelf: {type: string, description: Shelf path; absent when unshelved.}
+        readingStatus: {$ref: '#/components/schemas/ReadingStatus'}
+        progress:
+          type: array
+          description: '`[current, total]` pages as reported by Readest.'
+          items: {type: number}
+        lastReadAt: {type: string, format: date-time}
+        lastReadHash: {$ref: '#/components/schemas/BookHash'}
+    BookAlternate:
+      type: object
+      description: Alternate version or upstream source candidate for a work.
+      required: [id, sourceId, sourceName, hash, format, filePath, directDownload]
+      properties:
+        id: {type: string, pattern: '^[A-Za-z0-9_-]{8,64}$'}
+        sourceId: {type: string}
+        sourceName: {type: string}
+        hash: {type: string, pattern: '^[A-Za-z0-9_-]{8,64}$'}
+        format: {$ref: '#/components/schemas/BookFormat'}
+        size: {type: integer, format: int64}
+        title: {type: string}
+        authors:
+          type: array
+          items: {type: string}
+        quality: {type: string}
+        filePath: {type: string}
+        coverPath: {type: string}
+        detailPath: {type: string}
+        directDownload: {type: boolean}
+        tier: {$ref: '#/components/schemas/CandidateTier'}
+        cached: {type: boolean}
+        sourceKind: {$ref: '#/components/schemas/SourceKind'}
+        quota: {$ref: '#/components/schemas/QuotaInfo'}
+        availableFormats:
+          type: array
+          description: Formats offered for on-demand packaging by external online search sources; never populated by the primary BookRoom library (see `files`).
+          items: {type: string}
+        chapterCount: {type: integer}
+        latestChapter: {type: string}
+        wordCount: {type: integer, format: int64}
+        verifiedPartialMd5: {type: string, pattern: '^[0-9a-f]{32}$'}
+        hasCover: {type: boolean}
+        score: {type: number, format: double}
+    Book:
+      type: object
+      description: |
+        Canonical wire representation of a library work or grouped search result.
+        - `hash` is a service-scoped item handle (`^[A-Za-z0-9_-]{8,64}$`): 32-hex `partialMD5` in BookRoom, or an opaque candidate ID such as `a_<16hex>` in search aggregators.
+        - Cross-service physical file matching MUST use `verifiedPartialMd5` (`^[0-9a-f]{32}$`), never `hash`.
+      required: [hash, format, size, title, authors, tags, workType, hasCover, lockedFields, addedAt, updatedAt, state]
+      properties:
+        hash: {type: string, pattern: '^[A-Za-z0-9_-]{8,64}$', description: Service-scoped item handle (32-hex partialMD5 in BookRoom, or opaque candidate ID such as `a_<16hex>` in search services).}
+        workId: {$ref: '#/components/schemas/WorkId'}
+        workKey: {type: string}
+        format: {$ref: '#/components/schemas/BookFormat'}
+        size: {type: integer, format: int64}
+        originalFilename: {type: string}
+        files:
+          type: array
+          description: Physical files of this work, ordered by effective primary first, then format priority (`EPUB > AZW3 > MOBI > AZW > FB2 > FBZ > CBZ > PDF > TXT > MD > CBR`), `addedAt DESC`, `hash ASC`.
+          items: {$ref: '#/components/schemas/BookFile'}
+        title: {type: string}
+        authors:
+          type: array
+          items: {type: string}
+        series: {type: string}
+        seriesIndex: {type: number}
+        description: {type: string}
+        publisher: {type: string}
+        published: {type: string, description: 'Free-form date, e.g. `2008` or `2008-01-09`.'}
+        language: {type: string}
+        isbn: {type: string}
+        tags:
+          type: array
+          items: {type: string}
+        pageCount: {type: integer}
+        workType: {$ref: '#/components/schemas/WorkType'}
+        hasCover: {type: boolean}
+        lockedFields:
+          type: array
+          items: {type: string}
+        metadataSource: {type: string, description: 'Source of the last applied scrape, e.g. `openlibrary:OL123W`.'}
+        webnovel: {$ref: '#/components/schemas/WebnovelInfo'}
+        addedAt: {type: string, format: date-time}
+        updatedAt: {type: string, format: date-time}
+        state: {$ref: '#/components/schemas/BookState'}
+        source: {$ref: '#/components/schemas/BookSourceLabel'}
+        sourceId: {type: string}
+        sourceName: {type: string}
+        filePath: {type: string}
+        coverPath: {type: string}
+        detailPath: {type: string}
+        tier: {$ref: '#/components/schemas/CandidateTier'}
+        cached: {type: boolean}
+        sourceKind: {$ref: '#/components/schemas/SourceKind'}
+        quota: {$ref: '#/components/schemas/QuotaInfo'}
+        availableFormats:
+          type: array
+          description: Formats offered for on-demand packaging by external online search sources; never populated by the primary BookRoom library (see `files`).
+          items: {type: string}
+        chapterCount: {type: integer}
+        latestChapter: {type: string}
+        wordCount: {type: integer, format: int64}
+        verifiedPartialMd5: {type: string, pattern: '^[0-9a-f]{32}$'}
+        alternates:
+          type: array
+          items: {$ref: '#/components/schemas/BookAlternate'}
+        score: {type: number, format: double}
+        uniqueSources: {type: integer}
+        matchTier: {type: integer}
+    SearchWarning:
+      type: object
+      required: [provider, providerName, code, message]
+      properties:
+        provider: {type: string}
+        providerName: {type: string}
+        code: {$ref: '#/components/schemas/ProblemCode'}
+        message: {type: string}
+        challengeKind: {$ref: '#/components/schemas/ChallengeKind'}
+        retryAfterSeconds: {type: integer}
+    BookPage:
+      type: object
+      required: [items, total]
+      properties:
+        items:
+          type: array
+          items: {$ref: '#/components/schemas/Book'}
+        total: {type: integer, description: Number of matching works.}
+        nextCursor: {type: string, description: Absent on the last page.}
+        warnings:
+          type: array
+          items: {$ref: '#/components/schemas/SearchWarning'}
+    BookSourcesResponse:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: {$ref: '#/components/schemas/BookAlternate'}
+    SubSource:
+      type: object
+      required: [id, name, kind, enabled, supportsSearch, supportsExplore]
+      properties:
+        id: {type: string}
+        name: {type: string}
+        group: {type: string}
+        groups:
+          type: array
+          items: {type: string}
+        kind: {$ref: '#/components/schemas/SubSourceKind'}
+        enabled: {type: boolean}
+        status: {$ref: '#/components/schemas/SubSourceStatus'}
+        disabledReason: {type: string}
+        challengeKind: {$ref: '#/components/schemas/ChallengeKind'}
+        supportsSearch: {type: boolean}
+        supportsExplore: {type: boolean}
+        description: {type: string}
+        formats:
+          type: array
+          items: {type: string}
+        weight: {type: integer}
+        hasLogin: {type: boolean}
+    SubSourceListResponse:
+      type: object
+      required: [items, total]
+      properties:
+        items:
+          type: array
+          items: {$ref: '#/components/schemas/SubSource'}
+        groups:
+          type: array
+          items: {type: string}
+        total: {type: integer}
+    ExploreMode:
+      type: string
+      enum: [library, passthrough, hybrid]
+    ExploreKindType:
+      type: string
+      enum: [url, text, button, toggle, select, section]
+    FlexChildStyle:
+      type: object
+      required: [layout_flexGrow, layout_flexShrink, layout_flexBasisPercent]
+      properties:
+        layout_flexGrow: {type: number}
+        layout_flexShrink: {type: number}
+        layout_alignSelf: {type: string}
+        layout_justifySelf: {type: string}
+        layout_flexBasisPercent: {type: number}
+        layout_wrapBefore: {type: boolean}
+        span: {type: integer, minimum: 1, maximum: 6}
+    ExploreKind:
+      type: object
+      required: [id, title, type]
+      properties:
+        id: {type: string}
+        title: {type: string}
+        displayName: {type: string}
+        type: {$ref: '#/components/schemas/ExploreKindType'}
+        interactive: {type: boolean}
+        hasAction: {type: boolean}
+        chars:
+          type: array
+          items: {type: string}
+        default: {type: string}
+        value: {type: string}
+        error: {type: string}
+        style: {$ref: '#/components/schemas/FlexChildStyle'}
+        filterKey: {type: string}
+        filterValue: {type: string}
+    ExploreFilterOption:
+      type: object
+      required: [value, label]
+      properties:
+        value: {type: string}
+        label: {type: string}
+        count: {type: integer}
+    ExploreFilterGroup:
+      type: object
+      required: [key, label, options]
+      properties:
+        key: {type: string}
+        label: {type: string}
+        type: {type: string}
+        options:
+          type: array
+          items: {$ref: '#/components/schemas/ExploreFilterOption'}
+    ExploreSource:
+      type: object
+      required: [id, name, kind, hasKinds]
+      properties:
+        id: {type: string}
+        name: {type: string}
+        group: {type: string}
+        kind: {$ref: '#/components/schemas/SubSourceKind'}
+        description: {type: string}
+        hasKinds: {type: boolean}
+        kinds:
+          type: array
+          items: {$ref: '#/components/schemas/ExploreKind'}
+    ExploreCatalogResponse:
+      type: object
+      required: [protocolVersion, mode, sources]
+      properties:
+        protocolVersion: {type: integer}
+        mode: {$ref: '#/components/schemas/ExploreMode'}
+        sources:
+          type: array
+          items: {$ref: '#/components/schemas/ExploreSource'}
+        filters:
+          type: array
+          items: {$ref: '#/components/schemas/ExploreFilterGroup'}
+    ExploreKindsResponse:
+      type: object
+      required: [sourceId, sourceName, kinds]
+      properties:
+        sourceId: {type: string}
+        sourceName: {type: string}
+        kinds:
+          type: array
+          items: {$ref: '#/components/schemas/ExploreKind'}
+        values:
+          type: object
+          additionalProperties: {type: string}
+    ExploreActionRequest:
+      type: object
+      properties:
+        kindId: {type: string}
+        title: {type: string}
+        value: {type: string}
+        values:
+          type: object
+          additionalProperties: {type: string}
+    ExploreActionResponse:
+      type: object
+      required: [sourceId, refreshed]
+      properties:
+        sourceId: {type: string}
+        kinds:
+          type: array
+          items: {$ref: '#/components/schemas/ExploreKind'}
+        values:
+          type: object
+          additionalProperties: {type: string}
+        refreshed: {type: boolean}
+        message: {type: string}
+    FieldError:
+      type: object
+      required: [field, message]
+      properties:
+        field: {type: string}
+        message: {type: string}
+        code: {type: string}
+    Problem:
+      type: object
+      description: RFC 9457 Problem Details payload.
+      required: [type, title, status, retryable]
+      properties:
+        type: {type: string, description: 'Stable problem URI reference (e.g. `urn:bookroom:problem:<code>` or `/problems/<code>`).'}
+        title: {type: string}
+        status: {type: integer}
+        code: {$ref: '#/components/schemas/ProblemCode'}
+        detail: {type: string}
+        instance: {type: string}
+        retryable: {type: boolean}
+        retryAfterSeconds: {type: integer}
+        challengeKind: {$ref: '#/components/schemas/ChallengeKind'}
+        remediation: {type: string}
+        traceId: {type: string}
+        fieldErrors:
+          type: array
+          items: {$ref: '#/components/schemas/FieldError'}
+    StreamFrame:
+      type: object
+      description: One NDJSON line emitted by streaming `GET /api/v1/books?stream=1`.
+      required: [type]
+      properties:
+        type: {type: string, enum: [start, batch, progress, warning, ping, done, error]}
+        protocolVersion: {type: integer}
+        query: {type: string}
+        phase: {type: string, enum: [fast, slow]}
+        provider: {type: string}
+        providerName: {type: string}
+        sourcesDone: {type: integer}
+        sourcesTotal: {type: integer}
+        fastPhaseMs: {type: integer}
+        items:
+          type: array
+          items: {$ref: '#/components/schemas/Book'}
+        code: {$ref: '#/components/schemas/ProblemCode'}
+        message: {type: string}
+        challengeKind: {$ref: '#/components/schemas/ChallengeKind'}
+        retryAfterSeconds: {type: integer}
+        ts: {type: integer, format: int64}
+        totalItems: {type: integer}
+        elapsedMs: {type: integer, format: int64}
+        nextCursor: {type: string}

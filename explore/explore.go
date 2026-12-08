@@ -6,10 +6,12 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	stdhash "hash"
 	"io"
 	"math"
 	"net/url"
@@ -585,11 +587,29 @@ func stripTrailingJSONCommas(src string) string {
 	return b.String()
 }
 
-// KindID generates a deterministic `ek_<16-hex>` identifier for a source's explore kind.
-func KindID(sourceID string, index int, title, rawURL string) string {
+// KindID generates a deterministic `ek_<16-hex>` identifier for a source's explore kind
+// using length-prefixed SHA-256 hashing over (sourceID, title, rawURL).
+// The index parameter is retained for backward source compatibility and ignored so rule
+// insertions/reordering do not invalidate existing kindIds.
+func KindID(sourceID string, _ int, title, rawURL string) string {
+	return StableKindID(sourceID, title, rawURL)
+}
+
+// StableKindID generates a deterministic `ek_<16-hex>` identifier for a source's explore kind
+// using length-prefixed SHA-256 hashing over (sourceID, title, rawURL).
+func StableKindID(sourceID, title, rawURL string) string {
 	h := sha256.New()
-	_, _ = fmt.Fprintf(h, "%s\x00%d\x00%s\x00%s", sourceID, index, title, rawURL)
+	writeLenPrefixed(h, sourceID)
+	writeLenPrefixed(h, title)
+	writeLenPrefixed(h, rawURL)
 	return "ek_" + hex.EncodeToString(h.Sum(nil)[:8])
+}
+
+func writeLenPrefixed(h stdhash.Hash, s string) {
+	var lenBuf [8]byte
+	binary.BigEndian.PutUint64(lenBuf[:], uint64(len(s)))
+	_, _ = h.Write(lenBuf[:])
+	_, _ = h.Write([]byte(s))
 }
 
 // ResolveLiteralViewName extracts the unquoted label from literal Legado viewName expressions
@@ -625,12 +645,15 @@ func CalculateFlexRows(kinds []protocol.ExploreKind, maxSpan int) [][]KindSpan {
 	var currentRow []KindSpan
 	currentSpan := 0
 
-	fillCurrentRowTail := func() {
+	fillCurrentRowTail := func(isTail bool) {
 		if len(currentRow) == 0 {
 			return
 		}
 		remain := maxSpan - currentSpan
 		if remain <= 0 {
+			return
+		}
+		if isTail && currentSpan*2 < maxSpan {
 			return
 		}
 		allSame := len(currentRow) > 1
@@ -668,23 +691,25 @@ func CalculateFlexRows(kinds []protocol.ExploreKind, maxSpan int) [][]KindSpan {
 
 		var span int
 		switch {
+		case style.Span >= 1 && style.Span <= maxSpan:
+			span = style.Span
 		case style.LayoutWrapBefore || style.LayoutFlexBasisPercent >= 1.0:
 			span = maxSpan
 		case style.LayoutFlexBasisPercent > 0:
 			span = int(math.Round(float64(maxSpan) * style.LayoutFlexBasisPercent))
-			if span < 1 {
-				span = 1
-			} else if span > maxSpan {
-				span = maxSpan
-			}
 		case style.LayoutFlexGrow > 0:
-			span = 3
+			span = int(math.Round(float64(maxSpan) * 0.5))
 		default:
-			span = 2
+			span = int(math.Round(float64(maxSpan) / 3.0))
+		}
+		if span < 1 {
+			span = 1
+		} else if span > maxSpan {
+			span = maxSpan
 		}
 
-		if (style.LayoutWrapBefore && len(currentRow) > 0) || (currentSpan+span > maxSpan) {
-			fillCurrentRowTail()
+		if len(currentRow) > 0 && (style.LayoutWrapBefore || currentSpan+span > maxSpan) {
+			fillCurrentRowTail(false)
 			rows = append(rows, currentRow)
 			currentRow = nil
 			currentSpan = 0
@@ -700,7 +725,7 @@ func CalculateFlexRows(kinds []protocol.ExploreKind, maxSpan int) [][]KindSpan {
 	}
 
 	if len(currentRow) > 0 {
-		fillCurrentRowTail()
+		fillCurrentRowTail(true)
 		rows = append(rows, currentRow)
 	}
 	return rows

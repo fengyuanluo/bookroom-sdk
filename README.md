@@ -8,13 +8,14 @@ Official zero-dependency Go SDK (`go 1.24`, 100% Go standard library) shared by 
 
 ## Features / 特性
 
-- **Zero external dependencies / 零第三方依赖**: Pure Go stdlib only (`net/http`, `encoding/json`, `bufio`, `crypto/sha256`, etc.).
-- **Canonical Wire Protocol (`protocol/`) / 统一线协议**: `Book`, `BookAlternate`, `BookPage`, `BookSourcesResponse`, `SearchWarning`, RFC 9457 `Problem`, NDJSON `StreamFrame`, `SubSource`, Explore catalog/kinds/actions, and typed query codecs.
-- **Legado Explore Engine (`explore/`) / Legado 发现规则解析**: Faithful Go port of Legado-E & legado-with-MD3 `exploreUrl` parsing (JSON array with lenient trailing commas & `null`-filtered `chars`, or `title::url` separated by `&&`/`\n`), `FlexChildStyle` defaults, 6-column `CalculateFlexRows` span layout, `ResolveLiteralViewName`, `ApplyPageTemplate` (`<opt1,opt2>`, `{{page}}`, `pageParam` fallback with safe exhaustion), and URL-safe base64 page cursors.
-- **CJK + Latin Relevance (`relevance/`) / 中英文相关性与元数据清洗**: Placeholder scrubbing (`未知`, `佚名`, `暂无简介`, `N/A`), title/author normalization (with pluggable `WithNormalizer` hook for OpenCC), Legado-inspired match buckets (`ScoreDetail`), distinct-source consensus (`UniqueProviders`), precision matching (`IsPrecisionMatch`), derivative demotion (`HasDerivativeMarker`), and deterministic `Score` / generic `Rank`.
-- **Streaming NDJSON (`ndjson/`) / 流式 NDJSON 编解码**: Thread-safe immediate-flush `Writer` and 4 MiB line-buffered `ReadStream`.
-- **Typed HTTP Client (`client/`) / 类型安全客户端**: Covers sources, JSON/NDJSON search with automatic fallback, book detail/alternates, and explore endpoints.
-- **Ergonomic Server Builder (`provider/`) / 极简服务端构建器**: Implement clean Go interfaces and pass to `provider.NewHandler(impl, opts...)` to expose a BookRoom-compatible server (including `Range`/`206` downloads, `302` redirects, CORS, Bearer auth, and RFC 9457 Problem responses) in under 50 lines of Go.
+- **Zero external dependencies / 零第三方依赖**: Pure Go stdlib only (`net/http`, `encoding/json`, `bufio`, `crypto/hmac`, `crypto/sha256`, etc.).
+- **Canonical Contract & Sync (`schema/`, `cmd/sync-openapi`) / 统一契约与机械同步**: Embedded OpenAPI 3.0.3 `schema/common.openapi.yaml` and stdlib `cmd/sync-openapi` CLI for deterministic cross-repo schema sync and drift checks (`-check`).
+- **Canonical Identity & File Hash (`hash/`, `protocol/`) / 文件哈希与归并键**: KOReader/Readest-compatible `hash.PartialMD5`, `hash.FormatPriorityTable`, `protocol.ComputeWorkKey`, `protocol.NormalizeISBN`, RFC 9457 `Problem` (31+ `ProblemCode`s), NDJSON `StreamFrame`, `SubSource` (with `status`, `disabledReason`, `challengeKind`, `groups`), and Explore catalog/kinds/actions.
+- **Legado Explore Engine (`explore/`) / Legado 发现规则解析**: Faithful Go port of Legado-E & legado-with-MD3 `exploreUrl` parsing, `FlexChildStyle` defaults, 6-column `CalculateFlexRows`, length-prefixed `KindID` / `StableKindID`, `ApplyPageTemplate`, and page cursors.
+- **CJK + Latin Relevance (`relevance/`) / 中英文相关性与元数据清洗**: Built-in OpenCC-derived Traditional-to-Simplified folding (extensible via `WithNormalizer`), ISBN exact matching, bidirectional CJK title+author split, bounded short-ASCII token matching, contextual derivative demotion, `Consensus` distinct-provider counting, and deterministic `Score` / generic `Rank`.
+- **Streaming NDJSON (`ndjson/`) / 流式 NDJSON 编解码**: Thread-safe immediate-flush `Writer` and `bufio.Reader`-based `ReadStream` / `ReadStreamWithOptions` (4 MiB payload limit, BOM/CR/CRLF tolerance, `IdleTimeout`, and RFC 9110 `Accept` q-weight `WantsStream`).
+- **Typed HTTP Client (`client/`) / 类型安全客户端**: Covers sources, JSON/NDJSON search (`SearchStream` returns `BookPage` directly on JSON servers without fabricating synthetic frames), `WithRetry`, `WithStreamIdleTimeout`, and `bookroom-sdk/v0.4.0` User-Agent.
+- **Turnkey Provider Builder (`provider/`) / 极简服务端构建器**: Compile-time typed `SourcePlugin` (plus optional `ExplorerPlugin`, `ExploreActionPlugin`, `HealthPlugin`, `CoverPlugin`, `DetailPlugin`, `StreamPlugin`) with `NewPluginHandler` / `MustNewPluginHandler`, automatic `WorkKey` & relevance ranking, 3-mode auth (`AuthModePublic` / `AuthModeToken` / `AuthModeAccount` / `AuthModeDelegated`), and stdlib HS256 `MintDelegatedSearchToken` / `VerifyDelegatedSearchToken`.
 
 ---
 
@@ -30,67 +31,39 @@ go get github.com/fengyuanluo/bookroom-sdk
 
 | Package | Purpose (EN) | 用途 (中文) |
 | --- | --- | --- |
-| [`protocol`](./protocol) | Canonical wire types, RFC 9457 `Problem`, query parsers | 规范化 HTTP/NDJSON 数据契约、RFC 9457 错误体、查询参数编解码 |
-| [`explore`](./explore) | Legado-E & MD3 explore parser, 6-col flex layout, page templates | Legado 发现规则解析、6 列弹性布局计算、分页模板与游标 |
-| [`relevance`](./relevance) | CJK/Latin normalization, placeholder scrubbing, relevance ranking | 中英文标题/作者标准化、占位词清洗与相关性排序 |
-| [`ndjson`](./ndjson) | NDJSON stream negotiation, immediate-flush writer, 4 MiB reader | 流式协商、并发安全实时帧写入与 4 MiB 行缓冲读取 |
-| [`client`](./client) | Typed HTTP & NDJSON client for BookRoom-compatible servers | 面向 BookRoom 与社区聚合端的强类型 HTTP/流式客户端 |
-| [`provider`](./provider) | Interface-driven `http.Handler` builder for custom providers | 基于接口的 stdlib `http.Handler` 适配器，快速构建兼容服务端 |
+| [`schema`](./schema) | Embedded canonical `common.openapi.yaml` shared contract | 内嵌 OpenAPI 3.0.3 共享线协议契约 |
+| [`cmd/sync-openapi`](./cmd/sync-openapi) | Mechanical OpenAPI schema synchronizer & `-check` gate | 跨仓 OpenAPI 共享 Schema 同步与零漂移校验 CLI |
+| [`hash`](./hash) | KOReader/Readest `PartialMD5`, hash validators, format priority | KOReader/Readest 兼容 `PartialMD5` 与格式优先级表 |
+| [`protocol`](./protocol) | Canonical wire types, `ComputeWorkKey`, `Problem`, query codecs | 规范化线协议、统一 `ComputeWorkKey`、RFC 9457 错误体与查询编解码 |
+| [`explore`](./explore) | Legado-E & MD3 explore parser, flex layout, stable `KindID`, cursors | Legado 发现规则解析、弹性布局、稳定 `KindID` 与分页游标 |
+| [`relevance`](./relevance) | Built-in Trad->Simp folding, ISBN/CJK/Latin scoring, `Consensus` | 内建简繁归一、ISBN/中英文相关性打分与多源共识计数 |
+| [`ndjson`](./ndjson) | Streaming NDJSON `WantsStream`, `Writer`, `ReadStreamWithOptions` | 流式协商、并发安全帧写入与容错行读取 |
+| [`client`](./client) | Typed HTTP & NDJSON client with `WithRetry` and `IdleTimeout` | 支持重试与流式空闲超时的强类型 HTTP/NDJSON 客户端 |
+| [`provider`](./provider) | Compile-time `SourcePlugin` builder, 3-mode auth & delegated JWT | 编译期强类型 `SourcePlugin` 适配器、三模鉴权与主库代签 JWT 校验 |
 
 ---
 
 ## Quick Start / 快速上手
 
-### Build a Provider in <50 Lines / 50 行内构建兼容服务端
+### Build a Turnkey Provider / 快速构建兼容服务端
 
 See [`examples/simple-provider/main.go`](./examples/simple-provider/main.go):
 
 ```go
-handler := provider.NewHandler(
-    myProvider,
+handler := provider.MustNewPluginHandler(
+    myPlugin, // implements provider.SourcePlugin (Descriptor, Search, Download)
     provider.WithDefaultCORS(),
-    // Omit WithBearerToken for unauthenticated public access; an empty token fails closed (401).
-    provider.WithBearerToken("your-secret-token"),
+    // AuthModePublic for open sources, AuthModeToken for shared passcode,
+    // AuthModeAccount for Basic/Bearer accounts, or AuthModeDelegated for BookRoom JWTs.
+    provider.WithAuthConfig(provider.AuthConfig{
+        Mode:        provider.AuthModeToken,
+        AccessToken: "your-secret-token",
+    }),
 )
 log.Fatal(http.ListenAndServe(":8090", handler))
 ```
 
-Mounted routes / 自动挂载的路由:
-
-- `GET /healthz`
-- `GET /api/v1/sources`
-- `GET /api/v1/books` (supports JSON `BookPage` & `?stream=1` / `Accept: application/x-ndjson`)
-- `GET /api/v1/books/{id}`
-- `GET /api/v1/books/{id}/sources`
-- `GET /api/v1/books/{id}/cover`
-- `GET /api/v1/books/{id}/file` (supports HTTP `Range` / `206` & `302` redirect)
-- `GET /api/v1/explore/catalog`
-- `GET /api/v1/explore/sources/{sourceId}/kinds`
-- `POST /api/v1/explore/sources/{sourceId}/action`
-- `GET /api/v1/explore/books`
-
-### Client Example / 客户端调用示例
-
-```go
-c, err := client.New("http://127.0.0.1:8090")
-if err != nil {
-    log.Fatal(err)
-}
-
-page, err := c.SearchStream(ctx, protocol.SearchBooksQuery{Q: "三体"}, func(f protocol.StreamFrame) error {
-    if f.Type == protocol.FrameBatch {
-        fmt.Printf("received %d books from %s\n", len(f.Items), f.ProviderName)
-    }
-    return nil
-})
-```
-
-### Relevance with Custom OpenCC Normalizer / 注入 OpenCC 简繁转换
-
-```go
-// Optional OpenCC normalizer in downstream services (e.g. bookroom-search):
-ranked := relevance.Rank("诡秘之主", works, extractCandidate, relevance.WithNormalizer(openccToSimplified))
-```
+Note: `WithBearerToken("")` fails closed and rejects all `/api/*` requests with `401 Unauthorized`; use `AuthConfig{Mode: provider.AuthModePublic}` (or omit auth options) for unauthenticated access.
 
 ---
 

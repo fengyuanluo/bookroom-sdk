@@ -202,6 +202,82 @@ func TestWriteBatchNormalizesNilSlicesWithoutMutatingInput(t *testing.T) {
 	}
 }
 
+func TestWave0NDJONHardening(t *testing.T) {
+	// 1. SDK-NDJ-003: Accept header media-type & q-weight negotiation.
+	acceptCases := []struct {
+		accept string
+		want   bool
+	}{
+		{"application/x-ndjson2", false},
+		{"application/x-ndjson;q=0", false},
+		{"application/x-ndjson;q=0.1, application/json;q=1", false},
+		{"application/x-ndjson;q=0.9, application/json;q=0.9", true},
+		{"application/json;q=0.5, application/ndjson;q=0.8", true},
+		{"text/html, */*;q=0.8", false},
+	}
+	for _, tc := range acceptCases {
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/books?q=test", nil)
+		req.Header.Set("Accept", tc.accept)
+		if got := ndjson.WantsStream(req); got != tc.want {
+			t.Fatalf("WantsStream(Accept=%q) = %v, want %v", tc.accept, got, tc.want)
+		}
+	}
+
+	// 2. SDK-NDJ-001: Exact 4 MiB payload line succeeds (delimiter excluded).
+	prefix := `{"type":"start","query":"`
+	suffix := `"}`
+	exactPad := ndjson.MaxLineBytes - len(prefix) - len(suffix)
+	exact4MiB := prefix + strings.Repeat("x", exactPad) + suffix + "\n"
+	var got4MiB []protocol.StreamFrame
+	if err := ndjson.ReadStream(context.Background(), strings.NewReader(exact4MiB), func(f protocol.StreamFrame) error {
+		got4MiB = append(got4MiB, f)
+		return nil
+	}); err != nil {
+		t.Fatalf("exact 4 MiB payload should succeed, got: %v", err)
+	}
+	if len(got4MiB) != 1 || len(got4MiB[0].Query) != exactPad {
+		t.Fatalf("unexpected decoded 4 MiB frame count=%d", len(got4MiB))
+	}
+
+	// 3. SDK-NDJ-002: BOM + CRLF + CR-only + SkipInvalidLines + single-line multi-object rejection.
+	bomCR := "\xEF\xBB\xBF{\"type\":\"start\",\"query\":\"a\"}\r\n{\"type\":\"progress\",\"provider\":\"p1\"}\r{\"type\":\"done\"}\r"
+	var gotCR []protocol.StreamFrame
+	if err := ndjson.ReadStream(context.Background(), strings.NewReader(bomCR), func(f protocol.StreamFrame) error {
+		gotCR = append(gotCR, f)
+		return nil
+	}); err != nil {
+		t.Fatalf("BOM/CRLF/CR stream failed: %v", err)
+	}
+	if len(gotCR) != 3 || gotCR[0].Query != "a" || gotCR[1].Provider != "p1" || gotCR[2].Type != protocol.FrameDone {
+		t.Fatalf("unexpected BOM/CR frames: %+v", gotCR)
+	}
+
+	twoObj := "{\"type\":\"start\"}{\"type\":\"done\"}\n"
+	if err := ndjson.ReadStream(context.Background(), strings.NewReader(twoObj), nil); err == nil {
+		t.Fatal("expected error for two JSON objects on one line")
+	}
+
+	mixed := "not-json\n{\"type\":\"start\",\"query\":\"ok\"}\n{\"type\":\"start\"}{\"type\":\"done\"}\n{\"type\":\"done\"}\n"
+	var skipped int
+	var kept []protocol.StreamFrame
+	err := ndjson.ReadStreamWithOptions(context.Background(), strings.NewReader(mixed), ndjson.ReadStreamOptions{
+		SkipInvalidLines: true,
+		MaxInvalidLines:  5,
+		OnInvalidLine: func([]byte, error) {
+			skipped++
+		},
+	}, func(f protocol.StreamFrame) error {
+		kept = append(kept, f)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("SkipInvalidLines failed: %v", err)
+	}
+	if skipped != 2 || len(kept) != 2 {
+		t.Fatalf("expected skipped=2 kept=2, got skipped=%d kept=%d", skipped, len(kept))
+	}
+}
+
 type errFlushWriter struct {
 	header   http.Header
 	buf      bytes.Buffer

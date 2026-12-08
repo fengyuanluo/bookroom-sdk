@@ -86,8 +86,15 @@ func TestKindIDAndResolveLiteralViewName(t *testing.T) {
 	if id1 != id2 {
 		t.Fatalf("expected deterministic KindID, got %q != %q", id1, id2)
 	}
-	if id1 == id3 {
-		t.Fatalf("expected different index to yield different KindID")
+	if id1 != id3 {
+		t.Fatalf("expected KindID to be invariant to array index, got %q != %q", id1, id3)
+	}
+	if id1 != explore.StableKindID("src_a", "玄幻", "/xuanhuan") {
+		t.Fatalf("KindID and StableKindID mismatch")
+	}
+	// NUL bytes cannot cause collisions under length-prefixed hashing.
+	if explore.StableKindID("s\x001", "a", "b") == explore.StableKindID("s", "1\x00a", "b") {
+		t.Fatal("length-prefixed KindID must prevent NUL-delimited collisions")
 	}
 	if !regexp.MustCompile(`^ek_[0-9a-f]{16}$`).MatchString(id1) {
 		t.Fatalf("KindID %q does not match ek_<16-hex>", id1)
@@ -133,6 +140,43 @@ func TestCalculateFlexRowsAndToProtocolKinds(t *testing.T) {
 	}
 	if rows[3][0].Span != 6 {
 		t.Fatalf("row 3 wrapBefore item = %+v, want [6]", rows[3])
+	}
+
+	// Tail-row single default chip does not stretch 3x to fill 6 columns; maxSpan < 6 preserves valid spans.
+	seven := make([]protocol.ExploreKind, 7)
+	for i := range seven {
+		seven[i] = protocol.ExploreKind{ID: fmt.Sprintf("%d", i)}
+	}
+	sevenRows := explore.CalculateFlexRows(seven, 6)
+	if len(sevenRows) != 3 || len(sevenRows[2]) != 1 || sevenRows[2][0].Span != 2 {
+		t.Fatalf("expected tail single chip to remain span 2 (no 3x stretch), got %+v", sevenRows)
+	}
+	for maxSpan := 1; maxSpan <= 6; maxSpan++ {
+		rowsForMax := explore.CalculateFlexRows(seven, maxSpan)
+		for ri, row := range rowsForMax {
+			if len(row) == 0 {
+				t.Fatalf("maxSpan=%d row %d is empty", maxSpan, ri)
+			}
+			sum := 0
+			for _, item := range row {
+				if item.Span < 1 || item.Span > maxSpan {
+					t.Fatalf("maxSpan=%d row %d invalid item span %d", maxSpan, ri, item.Span)
+				}
+				sum += item.Span
+			}
+			if sum > maxSpan || (ri < len(rowsForMax)-1 && sum != maxSpan) {
+				t.Fatalf("maxSpan=%d row %d unexpected sum=%d", maxSpan, ri, sum)
+			}
+		}
+	}
+
+	// Explicit Style.Span in [1, maxSpan] is honored.
+	explicitRows := explore.CalculateFlexRows([]protocol.ExploreKind{
+		{ID: "x1", Style: &protocol.FlexChildStyle{Span: 4}},
+		{ID: "x2", Style: &protocol.FlexChildStyle{Span: 2}},
+	}, 6)
+	if len(explicitRows) != 1 || explicitRows[0][0].Span != 4 || explicitRows[0][1].Span != 2 {
+		t.Fatalf("expected explicit Span [4, 2] to be honored, got %+v", explicitRows)
 	}
 
 	// Unequal non-equal row: [0.33->2, 0.5->3] -> remain 1 goes to last => [2, 4]
