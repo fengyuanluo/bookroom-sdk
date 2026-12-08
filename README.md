@@ -65,6 +65,32 @@ log.Fatal(http.ListenAndServe(":8090", handler))
 
 Note: `WithBearerToken("")` fails closed and rejects all `/api/*` requests with `401 Unauthorized`; use `AuthConfig{Mode: provider.AuthModePublic}` (or omit auth options) for unauthenticated access.
 
+### 3-Tier Identity Model (`v0.4.0+`) / 三层身份模型
+
+| Field / Function | Format | Scope & Owner |
+| --- | --- | --- |
+| `Book.hash` | `^[A-Za-z0-9_-]{8,64}$` | Per-service item handle (`partialMD5` on `BookRoom`; opaque `a_<16hex>` handle on `bookroom-search` / community plugins) |
+| `Book.verifiedPartialMd5` | `^[0-9a-f]{32}$` | Verified physical file `hash.PartialMD5` for cross-service file deduplication |
+| `Book.workId` | `^wk_[0-9a-f]{32}$` | `BookRoom` library work ID (`hash.IsValidWorkID`) |
+| `protocol.ComputeWorkKey` | `work:...` / `isbn:...` / `anon:...` | Canonical cross-source work grouping key (verified against `testdata/golden_vectors.json`) |
+
+### 1-Line Mounting in `bookroom-search` (`sdkadapter`) / 在 BRS 中一行挂载
+
+Any `provider.SourcePlugin` (plus optional `ExplorerPlugin`, `HealthPlugin`, `CoverPlugin`, `DetailPlugin`, `StreamPlugin`) can be mounted directly as a built-in `bookroom-search` channel without rewriting HTTP handlers:
+
+```go
+// Inside bookroom-search internal/catalog/channels/... init() or bootstrap:
+sdkadapter.Register("my-source", myPlugin,
+    sdkadapter.WithDefaultPriority(40),
+    sdkadapter.WithGroups("Community"),
+)
+```
+
+### OpenAPI Contract Sync & Delegated Search Auth / 契约同步与代签搜索凭证
+
+- **Contract Sync**: Run `go run ./cmd/sync-openapi -target ../BookRoom/api/openapi.yaml` (or `-check` in CI) to mechanically sync `schema/common.openapi.yaml` into service OpenAPI specs.
+- **Paired Delegated Search**: `BookRoom` mints short-lived HS256 JWTs via `provider.MintDelegatedSearchToken` (`iss="bookroom"`, `aud="bookroom-search"`, `scope="search"`), and `bookroom-search` / community plugins validate them via `AuthModeDelegated` / `provider.VerifyDelegatedSearchToken` using a dedicated `DELEGATED_SEARCH_SECRET`.
+
 ---
 
 ## License / 许可证

@@ -1,0 +1,255 @@
+{
+  "version": 1,
+  "description": "Cross-language golden vectors shared between bookroom-sdk (Go) and BookRoom-Reader (TypeScript) for WorkKey, CJK normalization, and PartialMD5.",
+  "workKey": [
+    {
+      "name": "cjk-simplified-basic",
+      "title": "《三体》",
+      "authors": ["刘慈欣"],
+      "expectedWorkKey": "work:三体::刘慈欣"
+    },
+    {
+      "name": "cjk-traditional-edition-role-tag",
+      "title": "《三體》【精校版】",
+      "authors": ["[中] 劉慈欣 著"],
+      "expectedWorkKey": "work:三体::刘慈欣"
+    },
+    {
+      "name": "cjk-format-bracket-tag",
+      "title": "三体 [EPUB]",
+      "authors": ["刘慈欣"],
+      "expectedWorkKey": "work:三体::刘慈欣"
+    },
+    {
+      "name": "cjk-double-bracket-edition-tail",
+      "title": "《三體》【精校版】(全本)",
+      "authors": ["[中] 劉慈欣 著"],
+      "expectedWorkKey": "work:三体::刘慈欣"
+    },
+    {
+      "name": "cjk-vol-chinese-numeral",
+      "title": "三体 第一部",
+      "authors": ["刘慈欣"],
+      "expectedWorkKey": "work:三体第一部::刘慈欣::第一部"
+    },
+    {
+      "name": "cjk-vol-traditional-ce",
+      "title": "三體 第1冊",
+      "authors": ["劉慈欣"],
+      "expectedWorkKey": "work:三体第1册::刘慈欣::第1册"
+    },
+    {
+      "name": "cjk-vol-simplified-ce-2",
+      "title": "三体 第2册",
+      "authors": ["刘慈欣"],
+      "expectedWorkKey": "work:三体第2册::刘慈欣::第2册"
+    },
+    {
+      "name": "cjk-split-part-upper",
+      "title": "白夜行（上）",
+      "authors": ["东野圭吾"],
+      "expectedWorkKey": "work:白夜行上::东野圭吾::part:上"
+    },
+    {
+      "name": "cjk-split-part-lower-trad",
+      "title": "白夜行（下）",
+      "authors": ["東野圭吾"],
+      "expectedWorkKey": "work:白夜行下::东野圭吾::part:下"
+    },
+    {
+      "name": "en-vol-abbreviated",
+      "title": "Dune (Vol. 1)",
+      "authors": ["Frank Herbert"],
+      "expectedWorkKey": "work:dune vol 1::frank herbert::vol:1"
+    },
+    {
+      "name": "en-vol-word",
+      "title": "Dune (Volume 2)",
+      "authors": ["Frank Herbert"],
+      "expectedWorkKey": "work:dune vol 2::frank herbert::vol:2"
+    },
+    {
+      "name": "series-index-1",
+      "title": "Foundation",
+      "authors": ["Isaac Asimov"],
+      "seriesIndex": 1,
+      "expectedWorkKey": "work:foundation::isaac asimov::idx:1"
+    },
+    {
+      "name": "series-index-2",
+      "title": "Foundation",
+      "authors": ["Isaac Asimov"],
+      "seriesIndex": 2,
+      "expectedWorkKey": "work:foundation::isaac asimov::idx:2"
+    },
+    {
+      "name": "fullwidth-ascii-title",
+      "title": "Ｔｈｅ　Ｌｅｆｔ　Ｈａｎｄ　ｏｆ　Ｄａｒｋｎｅｓｓ",
+      "authors": ["Ursula K. Le Guin"],
+      "expectedWorkKey": "work:the left hand of darkness::ursula k le guin"
+    },
+    {
+      "name": "multi-author-array-sorted",
+      "title": "Good Omens",
+      "authors": ["Terry Pratchett", "Neil Gaiman"],
+      "expectedWorkKey": "work:good omens::neil gaiman|terry pratchett"
+    },
+    {
+      "name": "multi-author-ampersand-sorted",
+      "title": "Good Omens",
+      "authors": ["Neil Gaiman & Terry Pratchett"],
+      "expectedWorkKey": "work:good omens::neil gaiman|terry pratchett"
+    },
+    {
+      "name": "tech-suffix-cpp",
+      "title": "C++ Primer",
+      "authors": ["Stanley B. Lippman"],
+      "expectedWorkKey": "work:c++ primer::stanley b lippman"
+    },
+    {
+      "name": "tech-suffix-csharp",
+      "title": "C# in Depth",
+      "authors": ["Jon Skeet"],
+      "expectedWorkKey": "work:c# in depth::jon skeet"
+    },
+    {
+      "name": "cjk-trad-author-and-title",
+      "title": "詭秘之主",
+      "authors": ["愛潛水的烏賊"],
+      "expectedWorkKey": "work:诡秘之主::爱潜水的乌贼"
+    },
+    {
+      "name": "cjk-edition-tail-wanben",
+      "title": "凡人修仙傳（完本）",
+      "authors": ["忘語 著"],
+      "expectedWorkKey": "work:凡人修仙传::忘语"
+    },
+    {
+      "name": "isbn10-normalized-to-isbn13",
+      "title": "三体",
+      "authors": [],
+      "isbn": "7-5366-9293-5",
+      "expectedWorkKey": "isbn:9787536692930"
+    },
+    {
+      "name": "isbn13-with-unknown-author",
+      "title": "The Three-Body Problem",
+      "authors": ["Unknown"],
+      "isbn": "978-7-5366-9293-0",
+      "expectedWorkKey": "isbn:9787536692930"
+    },
+    {
+      "name": "isbn13-with-split-part",
+      "title": "三体（上）",
+      "authors": [],
+      "isbn": "9787536692930",
+      "expectedWorkKey": "isbn:9787536692930|part:上"
+    },
+    {
+      "name": "sdk-anon-fallback-id",
+      "title": "Unknown Author Book",
+      "authors": [],
+      "fallbackId": "a_1234567890abcdef",
+      "sdkOnly": true,
+      "expectedWorkKey": "anon:a_1234567890abcdef"
+    }
+  ],
+  "cjkNormalize": [
+    {
+      "name": "santi",
+      "input": "《三體》",
+      "expected": "《三体》"
+    },
+    {
+      "name": "liucixin",
+      "input": "劉慈欣",
+      "expected": "刘慈欣"
+    },
+    {
+      "name": "hongloumeng",
+      "input": "紅樓夢",
+      "expected": "红楼梦"
+    },
+    {
+      "name": "taiwan-history",
+      "input": "臺灣歷史哲學經濟關係戰爭",
+      "expected": "台湾历史哲学经济关系战争"
+    },
+    {
+      "name": "system-dev",
+      "input": "系統設定與開發實戰",
+      "expected": "系统设定与开发实战"
+    },
+    {
+      "name": "guimizhizhu",
+      "input": "詭秘之主·愛潛水的烏賊",
+      "expected": "诡秘之主·爱潜水的乌贼"
+    },
+    {
+      "name": "qingyunian",
+      "input": "慶餘年 貓膩 著",
+      "expected": "庆余年 猫腻 著"
+    },
+    {
+      "name": "ascii-preserved",
+      "input": "Harry Potter and the Philosopher's Stone",
+      "expected": "Harry Potter and the Philosopher's Stone"
+    }
+  ],
+  "partialMd5": [
+    {
+      "name": "empty-0",
+      "pattern": "i*31+(i>>8)",
+      "size": 0,
+      "expected": "d41d8cd98f00b204e9800998ecf8427e"
+    },
+    {
+      "name": "below-first-chunk-500",
+      "pattern": "i*31+(i>>8)",
+      "size": 500,
+      "expected": "21f0df72cce9bc7da8dae2512ee5feed"
+    },
+    {
+      "name": "exact-1024",
+      "pattern": "i*31+(i>>8)",
+      "size": 1024,
+      "expected": "f4cd1641040a17288bb6104d9e66bdb5"
+    },
+    {
+      "name": "just-over-1024",
+      "pattern": "i*31+(i>>8)",
+      "size": 1025,
+      "expected": "170a888db01c00d8fc3e5d8d84de5838"
+    },
+    {
+      "name": "two-chunks-2048",
+      "pattern": "i*31+(i>>8)",
+      "size": 2048,
+      "expected": "d0e59a0c7b893c3b8d6a9bddbd64e631"
+    },
+    {
+      "name": "gap-between-1024-and-4096",
+      "pattern": "i*31+(i>>8)",
+      "size": 3000,
+      "expected": "d0e59a0c7b893c3b8d6a9bddbd64e631"
+    },
+    {
+      "name": "boundary-4096",
+      "pattern": "i*31+(i>>8)",
+      "size": 4096,
+      "expected": "d0e59a0c7b893c3b8d6a9bddbd64e631"
+    },
+    {
+      "name": "medium-200000",
+      "pattern": "i*31+(i>>8)",
+      "size": 200000,
+      "expected": "1784b150454ef4cf6780ceb94af0386f"
+    },
+    {
+      "name": "large-1050000",
+      "pattern": "i*31+(i>>8)",
+      "size": 1050000,
+      "expected": "0fca5c751677ecbc2dcfe80ea75ace32"
+    }
+  ]
+}
