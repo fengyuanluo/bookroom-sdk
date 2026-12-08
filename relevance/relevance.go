@@ -7,13 +7,16 @@ import (
 	"cmp"
 	"regexp"
 	"slices"
-	"sort"
 	"strings"
 	"unicode"
 	"unicode/utf8"
 
 	"github.com/fengyuanluo/bookroom-sdk/internal/textnorm"
 )
+
+// NormalizerVersion identifies the canonical normalization and scoring ruleset
+// version for external cache invalidation.
+const NormalizerVersion = textnorm.NormalizerVersion
 
 var (
 	asciiDerivativeRe   = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])(?:fanfics?|fan[\s_-]*fiction|summary|summaries|study[\s_-]+guides?|companion|analysis|reviews?|workbooks?)(?:$|[^a-z0-9])`)
@@ -126,23 +129,40 @@ func WithDerivativeMarkers(markers []string) Option {
 	}
 }
 
-// Scorer holds reusable options for normalization, scrubbing, and scoring.
+// Scorer holds reusable options and thread-safe bounded normalization caches
+// for scrubbing and relevance scoring.
 type Scorer struct {
-	cfg config
+	cfg    config
+	caches *scorerCaches
 }
 
-// New creates a Scorer with the given options.
+// New creates a Scorer with the given options and bounded thread-safe memoization caches.
 func New(opts ...Option) *Scorer {
+	return &Scorer{
+		cfg:    buildConfig(opts),
+		caches: newScorerCaches(),
+	}
+}
+
+func newUncachedScorer(opts ...Option) *Scorer {
+	return &Scorer{cfg: buildConfig(opts)}
+}
+
+func buildConfig(opts []Option) config {
 	var cfg config
 	for _, opt := range opts {
 		if opt != nil {
 			opt(&cfg)
 		}
 	}
-	return &Scorer{cfg: cfg}
+	return cfg
 }
 
-var defaultScorer = &Scorer{}
+func (s *Scorer) hasCustomConfig() bool {
+	return s != nil && (s.cfg.normalizer != nil || s.cfg.hasCustomMarkers)
+}
+
+var defaultScorer = &Scorer{caches: newScorerCaches()}
 
 // Consensus computes the canonical distinct provider count from a slice of source/provider
 // identifiers (trimmed, case-insensitive, ignoring empty entries).
@@ -217,6 +237,36 @@ func (s *Scorer) scrubList(items []string) []string {
 }
 
 func (s *Scorer) scrubAuthorList(authors []string) []string {
+	cached, copied := s.scrubAuthorSlice(authors)
+	if len(cached) == 0 {
+		return nil
+	}
+	if copied {
+		return cached
+	}
+	return slices.Clone(cached)
+}
+
+func (s *Scorer) scrubAuthorSlice(authors []string) (out []string, fresh bool) {
+	if len(authors) == 0 {
+		return nil, true
+	}
+	if s == nil {
+		s = defaultScorer
+	}
+	if s.caches != nil && s.caches.scrubAuthors != nil {
+		if cached, hit, cacheable := s.caches.scrubAuthors.getSlice(authors, maxShortCacheBytes); hit {
+			return cached, false
+		} else if cacheable {
+			computed := s.scrubAuthorListUncached(authors)
+			s.caches.scrubAuthors.setSlice(authors, maxShortCacheBytes, computed)
+			return computed, false
+		}
+	}
+	return s.scrubAuthorListUncached(authors), true
+}
+
+func (s *Scorer) scrubAuthorListUncached(authors []string) []string {
 	if len(authors) == 0 {
 		return nil
 	}
@@ -247,23 +297,101 @@ func (s *Scorer) scrubAuthorList(authors []string) []string {
 	return out
 }
 
-func (s *Scorer) normalizeTitleForMatch(title string) string {
-	var custom func(string) string
-	if s != nil {
-		custom = s.cfg.normalizer
+func (s *Scorer) normTitleCached(title string) titleNormEntry {
+	if title == "" {
+		return titleNormEntry{}
 	}
-	return textnorm.NormalizeTitleForMatch(title, custom)
+	if s == nil {
+		s = defaultScorer
+	}
+	if s.caches != nil && s.caches.titles != nil && len(title) <= maxShortCacheBytes {
+		if cached, ok := s.caches.titles.get(title); ok {
+			return cached
+		}
+	}
+	norm := textnorm.NormalizeTitleForMatch(title, s.cfg.normalizer)
+	compact := compactMatchForm(norm)
+	entry := titleNormEntry{
+		norm:         norm,
+		compact:      compact,
+		normRunes:    utf8.RuneCountInString(norm),
+		compactRunes: utf8.RuneCountInString(compact),
+		rawTrimRunes: utf8.RuneCountInString(strings.TrimSpace(title)),
+	}
+	if s.caches != nil && s.caches.titles != nil && len(title) <= maxShortCacheBytes {
+		s.caches.titles.set(title, entry)
+	}
+	return entry
+}
+
+func (s *Scorer) normalizeTitleForMatch(title string) string {
+	return s.normTitleCached(title).norm
+}
+
+func (s *Scorer) authorsCached(authors []string) authorNormEntry {
+	if len(authors) == 0 {
+		return authorNormEntry{}
+	}
+	if s == nil {
+		s = defaultScorer
+	}
+	if s.caches != nil && s.caches.authors != nil {
+		if cached, hit, cacheable := s.caches.authors.getSlice(authors, maxShortCacheBytes); hit {
+			return cached
+		} else if cacheable {
+			entry := s.computeAuthorsUncached(authors)
+			s.caches.authors.setSlice(authors, maxShortCacheBytes, entry)
+			return entry
+		}
+	}
+	return s.computeAuthorsUncached(authors)
+}
+
+func (s *Scorer) computeAuthorsUncached(authors []string) authorNormEntry {
+	normJoined := textnorm.NormalizeAuthorForMatch(authors, s.cfg.normalizer)
+	if normJoined == "" {
+		return authorNormEntry{}
+	}
+	normAuthors := strings.Split(normJoined, "|")
+	compactAuthors := make([]string, len(normAuthors))
+	compactRunes := make([]int, len(normAuthors))
+	for i, a := range normAuthors {
+		ca := compactMatchForm(a)
+		compactAuthors[i] = ca
+		compactRunes[i] = utf8.RuneCountInString(ca)
+	}
+	return authorNormEntry{
+		normJoined:         normJoined,
+		normAuthors:        normAuthors,
+		compactAuthors:     compactAuthors,
+		compactAuthorRunes: compactRunes,
+	}
 }
 
 func (s *Scorer) normalizeAuthorForMatch(authors []string) string {
-	var custom func(string) string
-	if s != nil {
-		custom = s.cfg.normalizer
-	}
-	return textnorm.NormalizeAuthorForMatch(authors, custom)
+	return s.authorsCached(authors).normJoined
 }
 
 func (s *Scorer) hasDerivativeMarker(title string) bool {
+	if title == "" {
+		return false
+	}
+	if s == nil {
+		s = defaultScorer
+	}
+	if s.caches != nil && s.caches.derivs != nil && len(title) <= maxShortCacheBytes {
+		if cached, ok := s.caches.derivs.get(title); ok {
+			return cached
+		}
+	}
+	res := s.hasDerivativeMarkerUncached(title)
+	if s.caches != nil && s.caches.derivs != nil && len(title) <= maxShortCacheBytes {
+		s.caches.derivs.set(title, res)
+	}
+	return res
+}
+
+func (s *Scorer) hasDerivativeMarkerUncached(title string) bool {
 	norm := s.normalizeText(title)
 	if norm == "" {
 		return false
@@ -333,6 +461,25 @@ func hasContextualMarker(normTitle, marker string) bool {
 }
 
 func (s *Scorer) normalizeTagsForMatch(tags []string) (normTags, compactTags []string) {
+	if len(tags) == 0 {
+		return nil, nil
+	}
+	if s == nil {
+		s = defaultScorer
+	}
+	if s.caches != nil && s.caches.tags != nil {
+		if cached, hit, cacheable := s.caches.tags.getSlice(tags, maxShortCacheBytes); hit {
+			return cached.norm, cached.compact
+		} else if cacheable {
+			norm, compact := s.normalizeTagsUncached(tags)
+			s.caches.tags.setSlice(tags, maxShortCacheBytes, tagNormEntry{norm: norm, compact: compact})
+			return norm, compact
+		}
+	}
+	return s.normalizeTagsUncached(tags)
+}
+
+func (s *Scorer) normalizeTagsUncached(tags []string) (normTags, compactTags []string) {
 	cleaned := s.scrubList(tags)
 	if len(cleaned) == 0 {
 		return nil, nil
@@ -354,34 +501,60 @@ func (s *Scorer) normalizeTagsForMatch(tags []string) (normTags, compactTags []s
 	return normTags, compactTags
 }
 
+func (s *Scorer) descCached(desc string) descNormEntry {
+	if desc == "" {
+		return descNormEntry{}
+	}
+	if s == nil {
+		s = defaultScorer
+	}
+	if s.caches != nil && s.caches.descs != nil && len(desc) <= maxDescCacheBytes {
+		if cached, ok := s.caches.descs.get(desc); ok {
+			return cached
+		}
+	}
+	var entry descNormEntry
+	if cleanDesc := s.scrubPlaceholder(desc); cleanDesc != "" {
+		normDesc := textnorm.CollapseMatchRunes(s.normalizeText(cleanDesc))
+		entry = descNormEntry{
+			norm:    normDesc,
+			compact: compactMatchForm(normDesc),
+		}
+	}
+	if s.caches != nil && s.caches.descs != nil && len(desc) <= maxDescCacheBytes {
+		s.caches.descs.set(desc, entry)
+	}
+	return entry
+}
+
+type tokenSplitPair struct {
+	left  string
+	right string
+}
+
+func isTokenBoundaryTitleAuthorSplitPairs(splits []tokenSplitPair, compactTitle string, compactAuthors []string) bool {
+	if len(splits) == 0 || compactTitle == "" || len(compactAuthors) == 0 {
+		return false
+	}
+	for _, sp := range splits {
+		for _, ca := range compactAuthors {
+			if ca == "" {
+				continue
+			}
+			if (sp.left == compactTitle && sp.right == ca) || (sp.left == ca && sp.right == compactTitle) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func containsTagQuery(normTag, compactTag, normQuery, compactQuery string) bool {
 	if isASCIIWord(compactQuery) && len(compactQuery) <= 2 {
 		return containsBoundedASCIIToken(normTag, compactQuery)
 	}
 	return (normQuery != "" && strings.Contains(normTag, normQuery)) ||
 		(compactQuery != "" && strings.Contains(compactTag, compactQuery))
-}
-
-func isTokenBoundaryTitleAuthorSplit(tokens []string, compactTitle string, compactAuthors []string) bool {
-	if len(tokens) < 2 || compactTitle == "" || len(compactAuthors) == 0 {
-		return false
-	}
-	for k := 1; k < len(tokens); k++ {
-		left := strings.Join(tokens[:k], "")
-		right := strings.Join(tokens[k:], "")
-		if left == "" || right == "" {
-			continue
-		}
-		for _, ca := range compactAuthors {
-			if ca == "" {
-				continue
-			}
-			if (left == compactTitle && right == ca) || (left == ca && right == compactTitle) {
-				return true
-			}
-		}
-	}
-	return false
 }
 
 func hasBoundedPrefix(haystack, prefix string) bool {
@@ -403,12 +576,25 @@ func containsQueryForm(normHaystack, compactHaystack, normQuery, compactQuery st
 }
 
 func (s *Scorer) mainTitlePenaltyMetrics(rawTitle string) (normMain, compactMain string, hasSub, hasVol bool) {
-	var custom func(string) string
-	if s != nil {
-		custom = s.cfg.normalizer
+	mm := s.mainMetricsCached(rawTitle)
+	return mm.normMain, mm.compactMain, mm.hasSub, mm.hasVol
+}
+
+func (s *Scorer) mainMetricsCached(rawTitle string) mainMetricsEntry {
+	if rawTitle == "" {
+		return mainMetricsEntry{}
 	}
+	if s == nil {
+		s = defaultScorer
+	}
+	if s.caches != nil && s.caches.mainMetrics != nil && len(rawTitle) <= maxShortCacheBytes {
+		if cached, ok := s.caches.mainMetrics.get(rawTitle); ok {
+			return cached
+		}
+	}
+	custom := s.cfg.normalizer
 	mainRaw, _, hasSub := textnorm.SplitSubtitle(rawTitle, custom)
-	hasVol = textnorm.ExtractVolumeMarker(rawTitle, nil, custom) != ""
+	hasVol := textnorm.ExtractVolumeMarker(rawTitle, nil, custom) != ""
 
 	mainClean := mainRaw
 	if hasVol {
@@ -416,52 +602,133 @@ func (s *Scorer) mainTitlePenaltyMetrics(rawTitle string) (normMain, compactMain
 		mainClean = textnorm.EnVolRe.ReplaceAllString(mainClean, " ")
 		mainClean = textnorm.SplitPartRe.ReplaceAllString(mainClean, " ")
 	}
-	normMain = s.normalizeTitleForMatch(mainClean)
-	compactMain = compactMatchForm(normMain)
-	return normMain, compactMain, hasSub, hasVol
+	normMain := s.normalizeTitleForMatch(mainClean)
+	compactMain := compactMatchForm(normMain)
+	entry := mainMetricsEntry{
+		normMain:         normMain,
+		compactMain:      compactMain,
+		normMainRunes:    utf8.RuneCountInString(normMain),
+		compactMainRunes: utf8.RuneCountInString(compactMain),
+		hasSub:           hasSub,
+		hasVol:           hasVol,
+	}
+	if s.caches != nil && s.caches.mainMetrics != nil && len(rawTitle) <= maxShortCacheBytes {
+		s.caches.mainMetrics.set(rawTitle, entry)
+	}
+	return entry
+}
+
+// PreparedQuery holds pre-normalized query state so repeated candidate scoring avoids
+// re-running query normalization, tokenization, ISBN parsing, and derivative marker checks.
+type PreparedQuery struct {
+	rawQuery           string
+	scorer             *Scorer
+	prepared           bool
+	empty              bool
+	normQuery          string
+	compactQuery       string
+	normQueryRunes     int
+	compactQueryRunes  int
+	shortASCII         bool
+	qISBN              string
+	qIsISBN            bool
+	normQueryAuthor    string
+	compactQueryAuthor string
+	tokens             []string
+	tokenSplits        []tokenSplitPair
+	queryHasVolume     bool
+	queryHasDerivative bool
+}
+
+func (s *Scorer) prepareQuery(rawQuery string) PreparedQuery {
+	if s == nil {
+		s = defaultScorer
+	}
+	if strings.TrimSpace(rawQuery) == "" {
+		return PreparedQuery{
+			rawQuery: rawQuery,
+			scorer:   s,
+			prepared: true,
+			empty:    true,
+		}
+	}
+	tq := s.normTitleCached(rawQuery)
+	if tq.norm == "" && tq.compact == "" {
+		return PreparedQuery{
+			rawQuery: rawQuery,
+			scorer:   s,
+			prepared: true,
+			empty:    true,
+		}
+	}
+	qISBN, qIsISBN := textnorm.NormalizeISBN(rawQuery)
+	normQueryAuthor := s.normalizeAuthorForMatch([]string{rawQuery})
+	compactQueryAuthor := compactMatchForm(normQueryAuthor)
+	tokens := s.splitQueryTokens(rawQuery)
+	var splits []tokenSplitPair
+	if len(tokens) >= 2 {
+		splits = make([]tokenSplitPair, 0, len(tokens)-1)
+		for k := 1; k < len(tokens); k++ {
+			left := strings.Join(tokens[:k], "")
+			right := strings.Join(tokens[k:], "")
+			if left != "" && right != "" {
+				splits = append(splits, tokenSplitPair{left: left, right: right})
+			}
+		}
+	}
+	return PreparedQuery{
+		rawQuery:           rawQuery,
+		scorer:             s,
+		prepared:           true,
+		normQuery:          tq.norm,
+		compactQuery:       tq.compact,
+		normQueryRunes:     tq.normRunes,
+		compactQueryRunes:  tq.compactRunes,
+		shortASCII:         isASCIIWord(tq.compact) && len(tq.compact) <= 2,
+		qISBN:              qISBN,
+		qIsISBN:            qIsISBN,
+		normQueryAuthor:    normQueryAuthor,
+		compactQueryAuthor: compactQueryAuthor,
+		tokens:             tokens,
+		tokenSplits:        splits,
+		queryHasVolume:     textnorm.ExtractVolumeMarker(rawQuery, nil, s.cfg.normalizer) != "",
+		queryHasDerivative: s.hasDerivativeMarker(rawQuery),
+	}
 }
 
 func (s *Scorer) scoreDetail(rawQuery string, c Candidate) ScoreBreakdown {
+	if s == nil {
+		s = defaultScorer
+	}
+	return s.scorePrepared(s.prepareQuery(rawQuery), c)
+}
+
+func (s *Scorer) scorePrepared(pq PreparedQuery, c Candidate) ScoreBreakdown {
 	isDerivative := s.hasDerivativeMarker(c.Title)
-	if strings.TrimSpace(rawQuery) == "" {
-		return ScoreBreakdown{Bucket: BucketNone, IsDerivative: isDerivative}
-	}
-	normQuery := s.normalizeTitleForMatch(rawQuery)
-	compactQuery := compactMatchForm(normQuery)
-	if normQuery == "" && compactQuery == "" {
+	if !pq.prepared || pq.empty {
 		return ScoreBreakdown{Bucket: BucketNone, IsDerivative: isDerivative}
 	}
 
-	var custom func(string) string
-	if s != nil {
-		custom = s.cfg.normalizer
-	}
-	qISBN, qIsISBN := textnorm.NormalizeISBN(rawQuery)
-	cISBN, cHasISBN := textnorm.NormalizeISBN(c.ISBN)
-	isISBNExact := qIsISBN && cHasISBN && qISBN == cISBN
-
-	normQueryAuthor := s.normalizeAuthorForMatch([]string{rawQuery})
-	compactQueryAuthor := compactMatchForm(normQueryAuthor)
-
-	normTitle := s.normalizeTitleForMatch(c.Title)
-	compactTitle := compactMatchForm(normTitle)
-
-	normAuthorsJoined := s.normalizeAuthorForMatch(c.Authors)
-	var normAuthors, compactAuthors []string
-	if normAuthorsJoined != "" {
-		normAuthors = strings.Split(normAuthorsJoined, "|")
-		compactAuthors = make([]string, len(normAuthors))
-		for i, a := range normAuthors {
-			compactAuthors[i] = compactMatchForm(a)
-		}
+	isISBNExact := false
+	if pq.qIsISBN && c.ISBN != "" {
+		cISBN, cHasISBN := textnorm.NormalizeISBN(c.ISBN)
+		isISBNExact = cHasISBN && pq.qISBN == cISBN
 	}
 
-	tokens := s.splitQueryTokens(rawQuery)
-	queryHasVolume := textnorm.ExtractVolumeMarker(rawQuery, nil, custom) != ""
+	tn := s.normTitleCached(c.Title)
+	normTitle := tn.norm
+	compactTitle := tn.compact
+	normTitleRunes := tn.normRunes
+	compactTitleRunes := tn.compactRunes
+
+	au := s.authorsCached(c.Authors)
+	normAuthors := au.normAuthors
+	compactAuthors := au.compactAuthors
+	compactAuthorRunes := au.compactAuthorRunes
 
 	isExactTitle := isISBNExact ||
-		(normTitle != "" && normQuery != "" && normTitle == normQuery) ||
-		(compactTitle != "" && compactQuery != "" && compactTitle == compactQuery)
+		(normTitle != "" && pq.normQuery != "" && normTitle == pq.normQuery) ||
+		(compactTitle != "" && pq.compactQuery != "" && compactTitle == pq.compactQuery)
 
 	var (
 		isTitlePrefix               bool
@@ -470,25 +737,32 @@ func (s *Scorer) scoreDetail(rawQuery string, c Candidate) ScoreBreakdown {
 		isExactTitleAuthorSplit     bool
 	)
 
-	normMain, compactMain, hasSub, hasVol := s.mainTitlePenaltyMetrics(c.Title)
-	calcPrefixOrContainsPenalty := func(fullNorm string, fullCompact string, useCompact bool) float64 {
-		baseTitle := normMain
+	mm := s.mainMetricsCached(c.Title)
+	normMain := mm.normMain
+	compactMain := mm.compactMain
+	hasSub := mm.hasSub
+	hasVol := mm.hasVol
+
+	calcPrefixOrContainsPenalty := func(useCompact bool) float64 {
+		var baseRunes, qLen int
 		if useCompact {
-			baseTitle = compactMain
-		}
-		if baseTitle == "" {
-			baseTitle = fullNorm
-			if useCompact {
-				baseTitle = fullCompact
+			if compactMain != "" {
+				baseRunes = mm.compactMainRunes
+			} else {
+				baseRunes = compactTitleRunes
 			}
+			qLen = pq.compactQueryRunes
+		} else {
+			if normMain != "" {
+				baseRunes = mm.normMainRunes
+			} else {
+				baseRunes = normTitleRunes
+			}
+			qLen = pq.normQueryRunes
 		}
-		qLen := utf8.RuneCountInString(normQuery)
-		if useCompact {
-			qLen = utf8.RuneCountInString(compactQuery)
-		}
-		extra := max(0, utf8.RuneCountInString(baseTitle)-qLen)
+		extra := max(0, baseRunes-qLen)
 		pen := float64(min(120, extra*3))
-		if hasVol && !queryHasVolume {
+		if hasVol && !pq.queryHasVolume {
 			pen += 30
 		} else if hasSub {
 			pen += 10
@@ -500,29 +774,29 @@ func (s *Scorer) scoreDetail(rawQuery string, c Candidate) ScoreBreakdown {
 	switch {
 	case isExactTitle:
 		titleScore = 1000
-	case hasBoundedPrefix(normTitle, normQuery):
+	case hasBoundedPrefix(normTitle, pq.normQuery):
 		isTitlePrefix = true
-		titleScore = 700 - calcPrefixOrContainsPenalty(normTitle, compactTitle, false)
-	case !(isASCIIWord(compactQuery) && len(compactQuery) <= 2) && hasBoundedPrefix(compactTitle, compactQuery):
+		titleScore = 700 - calcPrefixOrContainsPenalty(false)
+	case !pq.shortASCII && hasBoundedPrefix(compactTitle, pq.compactQuery):
 		isTitlePrefix = true
-		titleScore = 700 - calcPrefixOrContainsPenalty(normTitle, compactTitle, true)
-	case containsQueryForm(normTitle, compactTitle, normQuery, compactQuery):
-		base := normMain
-		if base == "" {
-			base = normTitle
+		titleScore = 700 - calcPrefixOrContainsPenalty(true)
+	case containsQueryForm(normTitle, compactTitle, pq.normQuery, pq.compactQuery):
+		baseRunes := mm.normMainRunes
+		if normMain == "" {
+			baseRunes = normTitleRunes
 		}
-		extra := max(0, utf8.RuneCountInString(base)-utf8.RuneCountInString(normQuery))
+		extra := max(0, baseRunes-pq.normQueryRunes)
 		pen := float64(min(120, extra*2))
-		if hasVol && !queryHasVolume {
+		if hasVol && !pq.queryHasVolume {
 			pen += 20
 		} else if hasSub {
 			pen += 10
 		}
 		titleScore = 500 - pen
-	case len(tokens) > 1:
+	case len(pq.tokens) > 1:
 		inTitle := 0
 		inCombined := 0
-		for _, tok := range tokens {
+		for _, tok := range pq.tokens {
 			if tok == "" {
 				continue
 			}
@@ -538,14 +812,14 @@ func (s *Scorer) scoreDetail(rawQuery string, c Candidate) ScoreBreakdown {
 				}
 			}
 		}
-		if inTitle == len(tokens) {
+		if inTitle == len(pq.tokens) {
 			allTokensInTitle = true
 			titleScore = 420
-		} else if inTitle > 0 && inCombined == len(tokens) {
+		} else if inTitle > 0 && inCombined == len(pq.tokens) {
 			isStrongTitleAuthorCombined = true
 			titleScore = 340
 		} else if inTitle > 0 {
-			titleScore = 220 * float64(inTitle) / float64(len(tokens))
+			titleScore = 220 * float64(inTitle) / float64(len(pq.tokens))
 		}
 	}
 
@@ -555,39 +829,39 @@ func (s *Scorer) scoreDetail(rawQuery string, c Candidate) ScoreBreakdown {
 	)
 	for i, a := range normAuthors {
 		ca := compactAuthors[i]
-		if (normQuery != "" && a == normQuery) ||
-			(compactQuery != "" && ca == compactQuery) ||
-			(normQueryAuthor != "" && a == normQueryAuthor) ||
-			(compactQueryAuthor != "" && ca == compactQueryAuthor) {
+		if (pq.normQuery != "" && a == pq.normQuery) ||
+			(pq.compactQuery != "" && ca == pq.compactQuery) ||
+			(pq.normQueryAuthor != "" && a == pq.normQueryAuthor) ||
+			(pq.compactQueryAuthor != "" && ca == pq.compactQueryAuthor) {
 			authorScore = 850
 			isExactAuthor = true
 			break
 		}
-		if containsQueryForm(a, ca, normQuery, compactQuery) ||
-			(normQueryAuthor != "" && containsQueryForm(a, ca, normQueryAuthor, compactQueryAuthor)) {
+		if containsQueryForm(a, ca, pq.normQuery, pq.compactQuery) ||
+			(pq.normQueryAuthor != "" && containsQueryForm(a, ca, pq.normQueryAuthor, pq.compactQueryAuthor)) {
 			if authorScore < 300 {
 				authorScore = 300
 			}
 			continue
 		}
 		// Reverse author substring match (e.g. query "刘慈欣" vs author "慈欣", or query "三体刘慈欣" vs author "刘慈欣").
-		if utf8.RuneCountInString(ca) >= 2 {
+		if compactAuthorRunes[i] >= 2 {
 			matchedReverse := false
 			if isASCIIWord(ca) && len(ca) <= 2 {
-				matchedReverse = containsBoundedASCIIToken(normQuery, ca) || containsBoundedASCIIToken(normQueryAuthor, ca)
+				matchedReverse = containsBoundedASCIIToken(pq.normQuery, ca) || containsBoundedASCIIToken(pq.normQueryAuthor, ca)
 			} else {
-				matchedReverse = (normQuery != "" && strings.Contains(normQuery, a)) ||
-					(compactQuery != "" && strings.Contains(compactQuery, ca)) ||
-					(normQueryAuthor != "" && strings.Contains(normQueryAuthor, a)) ||
-					(compactQueryAuthor != "" && strings.Contains(compactQueryAuthor, ca))
+				matchedReverse = (pq.normQuery != "" && strings.Contains(pq.normQuery, a)) ||
+					(pq.compactQuery != "" && strings.Contains(pq.compactQuery, ca)) ||
+					(pq.normQueryAuthor != "" && strings.Contains(pq.normQueryAuthor, a)) ||
+					(pq.compactQueryAuthor != "" && strings.Contains(pq.compactQueryAuthor, ca))
 			}
 			if matchedReverse && authorScore < 200 {
 				authorScore = 200
 			}
 		}
 	}
-	if authorScore < 300 && len(tokens) > 1 && len(normAuthors) > 0 {
-		for _, tok := range tokens {
+	if authorScore < 300 && len(pq.tokens) > 1 && len(normAuthors) > 0 {
+		for _, tok := range pq.tokens {
 			if tok == "" {
 				continue
 			}
@@ -607,20 +881,20 @@ func (s *Scorer) scoreDetail(rawQuery string, c Candidate) ScoreBreakdown {
 		}
 	}
 
-	if isTokenBoundaryTitleAuthorSplit(tokens, compactTitle, compactAuthors) {
+	if isTokenBoundaryTitleAuthorSplitPairs(pq.tokenSplits, compactTitle, compactAuthors) {
 		isExactTitleAuthorSplit = true
 	}
 
 	// Boost multi-token "<title> <author>" matches when the title itself matches a query token exactly.
-	if len(tokens) > 1 && isStrongTitleAuthorCombined && authorScore >= 300 &&
-		((normTitle != "" && slices.Contains(tokens, normTitle)) || (compactTitle != "" && slices.Contains(tokens, compactTitle))) {
+	if len(pq.tokens) > 1 && isStrongTitleAuthorCombined && authorScore >= 300 &&
+		((normTitle != "" && slices.Contains(pq.tokens, normTitle)) || (compactTitle != "" && slices.Contains(pq.tokens, compactTitle))) {
 		titleScore = 440
 	}
 
 	// Bidirectional spaceless CJK "<title><author>" or "<author><title>" queries (e.g. "三体刘慈欣" or "刘慈欣三体").
-	if len(tokens) <= 1 && !isExactTitle && !isExactAuthor &&
-		compactTitle != "" && utf8.RuneCountInString(compactTitle) >= 2 {
-		if matched, exactConcat := matchBidirectionalSpacelessSplit(compactQuery, compactTitle, compactAuthors); matched {
+	if len(pq.tokens) <= 1 && !isExactTitle && !isExactAuthor &&
+		compactTitle != "" && compactTitleRunes >= 2 {
+		if matched, exactConcat := matchBidirectionalSpacelessSplitMetrics(pq.compactQuery, pq.compactQueryRunes, compactTitle, compactTitleRunes, compactAuthors, compactAuthorRunes); matched {
 			if authorScore < 300 {
 				authorScore = 300
 			}
@@ -643,19 +917,19 @@ func (s *Scorer) scoreDetail(rawQuery string, c Candidate) ScoreBreakdown {
 	if len(normTags) > 0 {
 		for i, nt := range normTags {
 			ct := compactTags[i]
-			if (normQuery != "" && nt == normQuery) ||
-				(compactQuery != "" && ct == compactQuery) ||
-				(normQueryAuthor != "" && nt == normQueryAuthor) {
+			if (pq.normQuery != "" && nt == pq.normQuery) ||
+				(pq.compactQuery != "" && ct == pq.compactQuery) ||
+				(pq.normQueryAuthor != "" && nt == pq.normQueryAuthor) {
 				tagScore = 240
 				break
 			}
-			if containsTagQuery(nt, ct, normQuery, compactQuery) && tagScore < 160 {
+			if containsTagQuery(nt, ct, pq.normQuery, pq.compactQuery) && tagScore < 160 {
 				tagScore = 160
 			}
 		}
-		if tagScore == 0 && len(tokens) > 1 {
+		if tagScore == 0 && len(pq.tokens) > 1 {
 			matched := 0
-			for _, tok := range tokens {
+			for _, tok := range pq.tokens {
 				if tok == "" {
 					continue
 				}
@@ -666,19 +940,18 @@ func (s *Scorer) scoreDetail(rawQuery string, c Candidate) ScoreBreakdown {
 					}
 				}
 			}
-			if matched == len(tokens) {
+			if matched == len(pq.tokens) {
 				tagScore = 180
 			} else if matched > 0 {
-				tagScore = 120 * float64(matched) / float64(len(tokens))
+				tagScore = 120 * float64(matched) / float64(len(pq.tokens))
 			}
 		}
 	}
 
 	var descScore float64
-	if cleanDesc := s.scrubPlaceholder(c.Description); cleanDesc != "" {
-		normDesc := textnorm.CollapseMatchRunes(s.normalizeText(cleanDesc))
-		compactDesc := compactMatchForm(normDesc)
-		if containsQueryForm(normDesc, compactDesc, normQuery, compactQuery) {
+	if c.Description != "" {
+		dn := s.descCached(c.Description)
+		if dn.norm != "" && containsQueryForm(dn.norm, dn.compact, pq.normQuery, pq.compactQuery) {
 			descScore = 50
 		}
 	}
@@ -700,9 +973,8 @@ func (s *Scorer) scoreDetail(rawQuery string, c Candidate) ScoreBreakdown {
 		}
 	}
 
-	queryHasDerivative := s.hasDerivativeMarker(rawQuery)
 	var derivativePenalty float64
-	if isDerivative && !queryHasDerivative {
+	if isDerivative && !pq.queryHasDerivative {
 		derivativePenalty = 280
 		if bucket > BucketContains {
 			bucket = BucketContains
@@ -713,9 +985,8 @@ func (s *Scorer) scoreDetail(rawQuery string, c Candidate) ScoreBreakdown {
 	}
 
 	var noisePenalty float64
-	rawTitleRunes := utf8.RuneCountInString(strings.TrimSpace(c.Title))
-	normTitleRunes := utf8.RuneCountInString(normTitle)
-	excessBeyondQuery := max(0, rawTitleRunes-utf8.RuneCountInString(normQuery))
+	rawTitleRunes := tn.rawTrimRunes
+	excessBeyondQuery := max(0, rawTitleRunes-pq.normQueryRunes)
 	if strings.ContainsAny(c.Title, "\r\n") || (!isExactTitle && rawTitleRunes > 60 && excessBeyondQuery > 30) {
 		noisePenalty += 400
 		if bucket > BucketContains {
@@ -748,32 +1019,43 @@ func (s *Scorer) scoreDetail(rawQuery string, c Candidate) ScoreBreakdown {
 	}
 }
 
-func matchBidirectionalSpacelessSplit(compactQuery, compactTitle string, compactAuthors []string) (matched bool, exactConcat bool) {
-	if compactQuery == "" || compactTitle == "" || len(compactAuthors) == 0 {
+func matchBidirectionalSpacelessSplitMetrics(compactQuery string, queryRunes int, compactTitle string, titleRunes int, compactAuthors []string, compactAuthorRunes []int) (matched bool, exactConcat bool) {
+	if compactQuery == "" || compactTitle == "" || len(compactAuthors) == 0 || titleRunes < 2 {
 		return false, false
 	}
-	titleRunes := utf8.RuneCountInString(compactTitle)
-	queryRunes := utf8.RuneCountInString(compactQuery)
-	if titleRunes < 2 {
-		return false, false
-	}
-	for _, ca := range compactAuthors {
-		authorRunes := utf8.RuneCountInString(ca)
+	for i, ca := range compactAuthors {
+		authorRunes := compactAuthorRunes[i]
 		if authorRunes < 2 {
 			continue
 		}
-		if compactQuery == compactTitle+ca || compactQuery == ca+compactTitle {
-			return true, true
+		if len(compactQuery) == len(compactTitle)+len(ca) {
+			if (strings.HasPrefix(compactQuery, compactTitle) && strings.HasSuffix(compactQuery, ca)) ||
+				(strings.HasPrefix(compactQuery, ca) && strings.HasSuffix(compactQuery, compactTitle)) {
+				return true, true
+			}
 		}
-		if strings.Contains(compactQuery, compactTitle) {
-			rest := strings.Replace(compactQuery, compactTitle, "\x00", 1)
-			if strings.Contains(rest, ca) {
+		if len(compactQuery) < len(compactTitle) && len(compactQuery) < len(ca) {
+			continue
+		}
+		if idx := strings.Index(compactQuery, compactTitle); idx >= 0 {
+			left := compactQuery[:idx]
+			right := compactQuery[idx+len(compactTitle):]
+			if !strings.Contains(ca, "\x00") {
+				if strings.Contains(left, ca) || strings.Contains(right, ca) {
+					return true, queryRunes == titleRunes+authorRunes
+				}
+			} else if strings.Contains(strings.Replace(compactQuery, compactTitle, "\x00", 1), ca) {
 				return true, queryRunes == titleRunes+authorRunes
 			}
 		}
-		if strings.Contains(compactQuery, ca) {
-			rest := strings.Replace(compactQuery, ca, "\x00", 1)
-			if strings.Contains(rest, compactTitle) {
+		if idx := strings.Index(compactQuery, ca); idx >= 0 {
+			left := compactQuery[:idx]
+			right := compactQuery[idx+len(ca):]
+			if !strings.Contains(compactTitle, "\x00") {
+				if strings.Contains(left, compactTitle) || strings.Contains(right, compactTitle) {
+					return true, queryRunes == titleRunes+authorRunes
+				}
+			} else if strings.Contains(strings.Replace(compactQuery, ca, "\x00", 1), compactTitle) {
 				return true, queryRunes == titleRunes+authorRunes
 			}
 		}
@@ -802,8 +1084,10 @@ func (s *Scorer) consensusAndQualityBonus(c Candidate) float64 {
 	if c.HasCover {
 		bonus += 10
 	}
-	if len(s.scrubAuthorList(c.Authors)) > 0 {
-		bonus += 8
+	if len(c.Authors) > 0 {
+		if scrubbed, _ := s.scrubAuthorSlice(c.Authors); len(scrubbed) > 0 {
+			bonus += 8
+		}
 	}
 	return bonus
 }
@@ -902,6 +1186,34 @@ func compactMatchForm(s string) string {
 	if s == "" {
 		return ""
 	}
+	hasSpace := false
+	for i := 0; i < len(s); i++ {
+		b := s[i]
+		if b >= utf8.RuneSelf {
+			goto checkRunes
+		}
+		if b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '\v' || b == '\f' {
+			hasSpace = true
+			break
+		}
+	}
+	if !hasSpace {
+		return s
+	}
+	goto stripSpaces
+
+checkRunes:
+	for _, r := range s {
+		if unicode.IsSpace(r) {
+			hasSpace = true
+			break
+		}
+	}
+	if !hasSpace {
+		return s
+	}
+
+stripSpaces:
 	var b strings.Builder
 	b.Grow(len(s))
 	for _, r := range s {
@@ -947,12 +1259,30 @@ func HasDerivativeMarker(title string) bool {
 	return defaultScorer.hasDerivativeMarker(title)
 }
 
+// PrepareQuery precomputes normalized query forms, tokens, ISBN, and derivative
+// flags using defaultScorer (or New(opts...) when options are provided).
+func PrepareQuery(rawQuery string, opts ...Option) PreparedQuery {
+	if len(opts) == 0 {
+		return defaultScorer.PrepareQuery(rawQuery)
+	}
+	return New(opts...).PrepareQuery(rawQuery)
+}
+
+// ScorePrepared evaluates c against a PreparedQuery without repeating query normalization.
+func ScorePrepared(pq PreparedQuery, c Candidate) ScoreBreakdown {
+	sc := pq.scorer
+	if sc == nil {
+		sc = defaultScorer
+	}
+	return sc.ScorePrepared(pq, c)
+}
+
 // Score computes a deterministic CJK + Latin relevance score for c against rawQuery.
 func Score(rawQuery string, c Candidate, opts ...Option) float64 {
 	if len(opts) == 0 {
 		return defaultScorer.score(rawQuery, c)
 	}
-	return New(opts...).score(rawQuery, c)
+	return newUncachedScorer(opts...).score(rawQuery, c)
 }
 
 // ScoreDetail evaluates c against rawQuery and returns the MatchBucket and score breakdown.
@@ -960,7 +1290,7 @@ func ScoreDetail(rawQuery string, c Candidate, opts ...Option) ScoreBreakdown {
 	if len(opts) == 0 {
 		return defaultScorer.scoreDetail(rawQuery, c)
 	}
-	return New(opts...).scoreDetail(rawQuery, c)
+	return newUncachedScorer(opts...).scoreDetail(rawQuery, c)
 }
 
 // IsPrecisionMatch reports whether c satisfies precision search (Bucket >= BucketContains:
@@ -981,43 +1311,71 @@ func Rank[T any](rawQuery string, items []T, extract func(T) Candidate, opts ...
 
 // RankWithScorer scores and stably sorts a cloned copy of items using s.
 func RankWithScorer[T any](s *Scorer, rawQuery string, items []T, extract func(T) Candidate) []T {
-	out := slices.Clone(items)
-	if len(out) == 0 || strings.TrimSpace(rawQuery) == "" || extract == nil {
-		return out
+	if len(items) == 0 || strings.TrimSpace(rawQuery) == "" || extract == nil {
+		return slices.Clone(items)
 	}
 	if s == nil {
 		s = defaultScorer
 	}
+	pq := s.PrepareQuery(rawQuery)
 	type scoredItem struct {
-		item   T
-		detail ScoreBreakdown
+		idx    int
+		bucket MatchBucket
+		score  float64
 		tieKey string
 	}
-	scored := make([]scoredItem, len(out))
-	for i, it := range out {
-		cand := extract(it)
+	scored := make([]scoredItem, len(items))
+	for i := range items {
+		cand := extract(items[i])
+		detail := s.scorePrepared(pq, cand)
 		scored[i] = scoredItem{
-			item:   it,
-			detail: s.scoreDetail(rawQuery, cand),
+			idx:    i,
+			bucket: detail.Bucket,
+			score:  detail.Score,
 			tieKey: cand.TieBreakKey,
 		}
 	}
-	sort.SliceStable(scored, func(i, j int) bool {
-		if scored[i].detail.Bucket != scored[j].detail.Bucket {
-			return scored[i].detail.Bucket > scored[j].detail.Bucket
+	slices.SortStableFunc(scored, func(a, b scoredItem) int {
+		if a.bucket != b.bucket {
+			return cmp.Compare(b.bucket, a.bucket)
 		}
-		if scored[i].detail.Score != scored[j].detail.Score {
-			return scored[i].detail.Score > scored[j].detail.Score
+		if a.score > b.score {
+			return -1
 		}
-		if scored[i].tieKey != "" && scored[j].tieKey != "" && scored[i].tieKey != scored[j].tieKey {
-			return cmp.Compare(scored[i].tieKey, scored[j].tieKey) < 0
+		if a.score < b.score {
+			return 1
 		}
-		return false
+		if a.tieKey != "" && b.tieKey != "" && a.tieKey != b.tieKey {
+			return cmp.Compare(a.tieKey, b.tieKey)
+		}
+		return 0
 	})
-	for i := range scored {
-		out[i] = scored[i].item
+	ranked := make([]T, len(items))
+	for i, si := range scored {
+		ranked[i] = items[si.idx]
 	}
-	return out
+	return ranked
+}
+
+// PrepareQuery precomputes normalized query forms, tokens, ISBN, and derivative
+// flags using this Scorer's configured normalizer and derivative markers.
+func (s *Scorer) PrepareQuery(rawQuery string) PreparedQuery {
+	return s.prepareQuery(rawQuery)
+}
+
+// ScorePrepared evaluates c against pq using this Scorer's configured normalizer
+// and bounded caches (re-preparing pq if built by a differently configured Scorer).
+func (s *Scorer) ScorePrepared(pq PreparedQuery, c Candidate) ScoreBreakdown {
+	if s == nil {
+		s = defaultScorer
+	}
+	if !pq.prepared {
+		return ScoreBreakdown{Bucket: BucketNone, IsDerivative: s.hasDerivativeMarker(c.Title)}
+	}
+	if pq.scorer != s && (s.hasCustomConfig() || pq.scorer == nil || pq.scorer.hasCustomConfig()) {
+		pq = s.prepareQuery(pq.rawQuery)
+	}
+	return s.scorePrepared(pq, c)
 }
 
 // ScrubPlaceholder runs ScrubPlaceholder using this Scorer's configured normalizer.
