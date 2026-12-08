@@ -15,7 +15,8 @@ Official zero-dependency Go SDK (`go 1.24`, 100% Go standard library) shared by 
 - **CJK + Latin Relevance (`relevance/`) / 中英文相关性与元数据清洗**: Built-in OpenCC-derived Traditional-to-Simplified folding (extensible via `WithNormalizer`), ISBN exact matching, bidirectional CJK title+author split, bounded short-ASCII token matching, contextual derivative demotion, `Consensus` distinct-provider counting, and deterministic `Score` / generic `Rank`.
 - **Streaming NDJSON (`ndjson/`) / 流式 NDJSON 编解码**: Thread-safe immediate-flush `Writer` and `bufio.Reader`-based `ReadStream` / `ReadStreamWithOptions` (4 MiB payload limit, BOM/CR/CRLF tolerance, `IdleTimeout`, and RFC 9110 `Accept` q-weight `WantsStream`).
 - **Typed HTTP Client (`client/`) / 类型安全客户端**: Covers sources, JSON/NDJSON search (`SearchStream` returns `BookPage` directly on JSON servers without fabricating synthetic frames), `WithRetry`, `WithStreamIdleTimeout`, and `bookroom-sdk/v0.4.0` User-Agent.
-- **Turnkey Provider Builder (`provider/`) / 极简服务端构建器**: Compile-time typed `SourcePlugin` (plus optional `ExplorerPlugin`, `ExploreActionPlugin`, `HealthPlugin`, `CoverPlugin`, `DetailPlugin`, `StreamPlugin`) with `NewPluginHandler` / `MustNewPluginHandler`, automatic `WorkKey` & relevance ranking, 3-mode auth (`AuthModePublic` / `AuthModeToken` / `AuthModeAccount` / `AuthModeDelegated`), and stdlib HS256 `MintDelegatedSearchToken` / `VerifyDelegatedSearchToken`.
+- **Turnkey Provider Builder (`provider/`) / 极简服务端构建器**: Compile-time typed `SourcePlugin` (plus optional `ExplorerPlugin`, `ExploreActionPlugin`, `HealthPlugin`, `CoverPlugin`, `DetailPlugin`, `StreamPlugin`) with `NewPluginHandler` / `MustNewPluginHandler`, automatic `WorkKey` & relevance ranking, 4-mode auth (`AuthModePublic` / `AuthModeToken` / `AuthModeAccount` / `AuthModeDelegated`), and stdlib HS256 `MintDelegatedSearchToken` / `VerifyDelegatedSearchToken`.
+- **SSRF & Redirect Guard (`netutil/`) / 零依赖 SSRF 与重定向守卫**: Pure-stdlib `Policy`/`Guard` (`net.Dialer.Control` via `netip`), `CheckIP` (loopback/private/CGNAT/link-local/special-use), `TrustedHosts`, `ValidateURL`, and `RedirectPolicy` cross-origin header stripping & HTTPS downgrade blocking.
 
 ---
 
@@ -35,6 +36,7 @@ go get github.com/fengyuanluo/bookroom-sdk
 | [`cmd/sync-openapi`](./cmd/sync-openapi) | Mechanical OpenAPI schema synchronizer & `-check` gate | 跨仓 OpenAPI 共享 Schema 同步与零漂移校验 CLI |
 | [`hash`](./hash) | KOReader/Readest `PartialMD5`, hash validators, format priority | KOReader/Readest 兼容 `PartialMD5` 与格式优先级表 |
 | [`protocol`](./protocol) | Canonical wire types, `ComputeWorkKey`, `Problem`, query codecs | 规范化线协议、统一 `ComputeWorkKey`、RFC 9457 错误体与查询编解码 |
+| [`netutil`](./netutil) | Zero-dep stdlib SSRF guard, dialer `Control`, safe redirect policy | 纯标准库 SSRF 拨号校验、主机放行、`SanitizeURL` 与安全重定向策略 |
 | [`explore`](./explore) | Legado-E & MD3 explore parser, flex layout, stable `KindID`, cursors | Legado 发现规则解析、弹性布局、稳定 `KindID` 与分页游标 |
 | [`relevance`](./relevance) | Built-in Trad->Simp folding, ISBN/CJK/Latin scoring, `Consensus` | 内建简繁归一、ISBN/中英文相关性打分与多源共识计数 |
 | [`ndjson`](./ndjson) | Streaming NDJSON `WantsStream`, `Writer`, `ReadStreamWithOptions` | 流式协商、并发安全帧写入与容错行读取 |
@@ -80,7 +82,7 @@ Any `provider.SourcePlugin` (plus optional `ExplorerPlugin`, `HealthPlugin`, `Co
 
 ```go
 // Inside bookroom-search internal/catalog/channels/... init() or bootstrap:
-sdkadapter.Register("my-source", myPlugin,
+sdkadapter.Register(myPlugin,
     sdkadapter.WithDefaultPriority(40),
     sdkadapter.WithGroups("Community"),
 )
@@ -88,8 +90,17 @@ sdkadapter.Register("my-source", myPlugin,
 
 ### OpenAPI Contract Sync & Delegated Search Auth / 契约同步与代签搜索凭证
 
-- **Contract Sync**: Run `go run ./cmd/sync-openapi -target ../BookRoom/api/openapi.yaml` (or `-check` in CI) to mechanically sync `schema/common.openapi.yaml` into service OpenAPI specs.
+- **Contract Sync**: Run `go run ./cmd/sync-openapi -target ../BookRoom/api/openapi.yaml -exclude StreamFrame` (or `-check` in CI) to mechanically sync `schema/common.openapi.yaml` into service OpenAPI specs.
 - **Paired Delegated Search**: `BookRoom` mints short-lived HS256 JWTs via `provider.MintDelegatedSearchToken` (`iss="bookroom"`, `aud="bookroom-search"`, `scope="search"`), and `bookroom-search` / community plugins validate them via `AuthModeDelegated` / `provider.VerifyDelegatedSearchToken` using a dedicated `DELEGATED_SEARCH_SECRET`.
+
+---
+
+## Agent Skills / 智能体技能
+
+This repository provides [AGENTS.md](./AGENTS.md) and Agent Skills under `.agents/skills/`:
+
+- **[`bookroom-plugin-author`](./.agents/skills/bookroom-plugin-author/SKILL.md)** — For building standalone `provider.SourcePlugin` HTTP servers, configuring `AuthMode` + `netutil` SSRF guards, or mounting channels in `bookroom-search` via `sdkadapter.Register`.
+- **[`bookroom-sdk-dev`](./.agents/skills/bookroom-sdk-dev/SKILL.md)** — For maintaining `schema/common.openapi.yaml` + `protocol` types, running `cmd/sync-openapi`, maintaining `textnorm/v2` parity (`testdata/golden_vectors.json`), and preserving `relevance` 0-alloc budgets.
 
 ---
 
