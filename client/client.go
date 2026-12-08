@@ -26,7 +26,7 @@ const (
 	defaultRequestTimeout    = 30 * time.Second
 	defaultStreamIdleTimeout = 60 * time.Second
 	maxJSONResponseBytes     = 32 << 20 // 32 MiB
-	defaultUserAgent         = "bookroom-sdk/v0.4.0"
+	defaultUserAgent         = "bookroom-sdk/v0.5.0"
 )
 
 // ErrStreamInterrupted is returned when an NDJSON search stream reaches EOF without a `done` or `error` frame.

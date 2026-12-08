@@ -67,7 +67,7 @@ Verified against `bookroom-sdk@19c6435` (`provider/`, `protocol/`, `netutil/`, `
   - `NewWriter(w)` provides mutex-guarded `WriteStart`, `WriteBatch` (auto-calls `protocol.NormalizeBook`), `WriteProgress`, `WriteWarning`, `WritePing`, `WriteDone`, `WriteError`.
   - `ReadStreamWithOptions` handles BOM/CR/CRLF, `MaxLineBytes` (`4 MiB`), and `IdleTimeout`.
 - `explore`: `ParseKinds(raw)` -> `ToProtocolKinds(sourceID, raw, ...)` + `CalculateFlexRows` (`6` columns per row) + `ApplyPageTemplate` + `EncodePageCursor` / `DecodePageCursor`.
-- `client`: `New(baseURL, WithBearerToken, WithHTTPClient, WithRetry, WithStreamIdleTimeout)` (`User-Agent: bookroom-sdk/v0.4.0`, `32 MiB` JSON limit).
+- `client`: `New(baseURL, WithBearerToken, WithHTTPClient, WithRetry, WithStreamIdleTimeout)` (`User-Agent: bookroom-sdk/v0.5.0`, `32 MiB` JSON limit).
 
 ## 5. `bookroom-search` 1-Line Channel Mounting (`internal/catalog/sdkadapter/adapter.go`)
 

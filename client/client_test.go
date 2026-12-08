@@ -452,8 +452,8 @@ func TestClientWave0RetryUAIdleTimeoutAndProblemInference(t *testing.T) {
 	if attempts != 2 {
 		t.Fatalf("expected 2 attempts, got %d", attempts)
 	}
-	if seenUA != "bookroom-sdk/v0.4.0" {
-		t.Fatalf("User-Agent = %q, want bookroom-sdk/v0.4.0", seenUA)
+	if seenUA != "bookroom-sdk/v0.5.0" {
+		t.Fatalf("User-Agent = %q, want bookroom-sdk/v0.5.0", seenUA)
 	}
 
 	// 2. Retry-After header & retryable inference when Problem JSON omits code/retryable.

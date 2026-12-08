@@ -2,6 +2,21 @@
 
 All notable changes to `github.com/fengyuanluo/bookroom-sdk` are documented in this file.
 
+## v0.5.0 (2026-12-08)
+
+Performance, cross-language parity (`INV-2.4`), shared zero-dependency SSRF/redirect guards, and Agent Skills release.
+
+### Added
+- **Zero-Dependency `netutil` Package (`netutil/`)**: Pure stdlib `Policy`, `Guard` (`DialControl` via `netip`, IP/port/hostname/DNS checks, `ValidateTrustedHost`, `ValidateURL`), `SameOrigin`, `SanitizeURL`, `SanitizeErr`, `StripHeaders`, and `RedirectPolicy.CheckFunc` shared across `BookRoom`, `bookroom-search`, and community providers.
+- **Prepared Query & Sharded Pure-Function Memoization (`relevance/`)**: Exported `NormalizerVersion`, `PreparedQuery`, `PrepareQuery`, `ScorePrepared`, `(Scorer).PrepareQuery`, `(Scorer).ScorePrepared`, plus 32-shard bounded FIFO caches achieving 0 allocs/op on warm `ScorePrepared`.
+- **Optional `Book.coverHash` Schema Field (`schema/`, `protocol/`)**: Added backward-compatible `Book.coverHash` (`CoverHash string`) for immutable `?v=<coverHash>&w=` cover caching.
+- **Agent Skills & Rules**: Added `AGENTS.md` and `.agents/skills/{bookroom-plugin-author,bookroom-sdk-dev}` plus `Makefile` (`check`, `bench`, `race`, `lint`).
+
+### Changed & Fixed
+- **Cross-Language Normalization Parity (`INV-2.4`, `textnorm/v2`)**: Linearized `CollapseMatchRunes` (`O(N)`) with zero-alloc ASCII/CJK fast paths; added 37 context-sensitive `T2S_PHRASES` gated on `[乾覆鍊藉瞭]` (removing unconditional `乾->干`), `全` in `SplitPartRe` and bracket preservation, `IsLastNameFirst` / `SplitAuthorSegments` / comma-author inversion with pre-split `IsJunkPlaceholder` guard, and synced 10 new parity vectors with `BookRoom-Reader` in `testdata/golden_vectors.json`.
+- **OpenAPI YAML Fix (`schema/common.openapi.yaml`)**: Quoted `Book.properties.hash` description inside the flow mapping so strict OpenAPI loaders validate cleanly.
+- **Client & Boilerplate Deduplication**: Unified `client`, `explore`, and `provider` helpers; bumped default client User-Agent to `bookroom-sdk/v0.5.0`.
+
 ## v0.4.0 (2026-12-08)
 
 Wave 0 ecosystem contract convergence release across `BookRoom`, `bookroom-search`, `bookroom-sdk`, and `BookRoom-Reader`.
