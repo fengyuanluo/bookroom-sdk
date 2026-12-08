@@ -12,6 +12,11 @@ import (
 	"unicode/utf8"
 )
 
+// NormalizerVersion identifies the canonical text normalization and tokenization
+// behavior for downstream cross-version cache keying. Bump whenever normalization
+// tables, volume/edition folding, or match-rune collapsing changes.
+const NormalizerVersion = "textnorm/v1"
+
 var (
 	BracketBlockRe      = regexp.MustCompile(`[【\[（(]([^】\]）)]*)[】\]）)]`)
 	CJKVolRe            = regexp.MustCompile(`第\s*[0-9一二三四五六七八九十百千万两]+\s*[部卷册冊集回季]`)
@@ -71,6 +76,24 @@ var compatMultiMap = map[rune]string{
 	'⁰': "0",
 }
 
+func isASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= utf8.RuneSelf {
+			return false
+		}
+	}
+	return true
+}
+
+var asciiCollapseSep = func() [utf8.RuneSelf]bool {
+	var tbl [utf8.RuneSelf]bool
+	for i := range tbl {
+		r := rune(i)
+		tbl[i] = unicode.IsSpace(r) || unicode.IsPunct(r) || unicode.IsSymbol(r)
+	}
+	return tbl
+}()
+
 // FoldFullwidth converts Unicode fullwidth ASCII variants, compatibility ligatures,
 // Roman numeral codepoints, and non-ASCII spaces to canonical halfwidth forms and trims
 // surrounding whitespace, preserving letter case.
@@ -78,9 +101,36 @@ func FoldFullwidth(s string) string {
 	if s == "" {
 		return ""
 	}
+	if isASCII(s) {
+		return strings.TrimSpace(s)
+	}
+	needsRewrite := false
+	for _, r := range s {
+		if r < utf8.RuneSelf {
+			continue
+		}
+		if r == utf8.RuneError ||
+			r == '\u3000' || r == '\u00A0' || r == '\u2007' || r == '\u202F' || r == '\u2009' || r == '\u200A' ||
+			r == '\u200B' || r == '\u200C' || r == '\u200D' || r == '\uFEFF' ||
+			(r >= '\uFF01' && r <= '\uFF5E') {
+			needsRewrite = true
+			break
+		}
+		if _, ok := compatMultiMap[r]; ok {
+			needsRewrite = true
+			break
+		}
+	}
+	if !needsRewrite {
+		return strings.TrimSpace(s)
+	}
 	var b strings.Builder
 	b.Grow(len(s))
 	for _, r := range s {
+		if r < utf8.RuneSelf {
+			b.WriteByte(byte(r))
+			continue
+		}
 		switch {
 		case r == '\u3000' || r == '\u00A0' || r == '\u2007' || r == '\u202F' || r == '\u2009' || r == '\u200A':
 			b.WriteByte(' ')
@@ -102,11 +152,14 @@ func FoldFullwidth(s string) string {
 // FoldTradToSimp maps Traditional Chinese characters to Simplified Chinese using
 // the built-in OpenCC-derived rune table.
 func FoldTradToSimp(s string) string {
-	if s == "" {
-		return ""
+	if s == "" || isASCII(s) {
+		return s
 	}
 	changed := false
 	for _, r := range s {
+		if r < utf8.RuneSelf {
+			continue
+		}
 		if _, ok := tradToSimpRune[r]; ok {
 			changed = true
 			break
@@ -118,6 +171,10 @@ func FoldTradToSimp(s string) string {
 	var b strings.Builder
 	b.Grow(len(s))
 	for _, r := range s {
+		if r < utf8.RuneSelf {
+			b.WriteByte(byte(r))
+			continue
+		}
 		if simp, ok := tradToSimpRune[r]; ok {
 			b.WriteRune(simp)
 		} else {
@@ -158,24 +215,55 @@ func IsJunkPlaceholder(raw string, custom func(string) string) bool {
 }
 
 // CollapseMatchRunes lowercases s and normalizes punctuation/whitespace boundaries
-// consistently across CJK and Latin scripts.
+// consistently across CJK and Latin scripts in single-pass O(N) time.
 func CollapseMatchRunes(s string) string {
+	if s == "" {
+		return ""
+	}
+	if isASCII(s) {
+		return collapseMatchASCII(s)
+	}
 	var b strings.Builder
 	b.Grow(len(s))
 	prevSpace := true
 	prevCJK := false
 	prevTechBase := false
-	for _, r := range strings.ToLower(s) {
-		if (r == '+' || r == '#') && prevTechBase {
-			b.WriteRune(r)
+	pendingSpace := false
+	for _, r := range s {
+		if r < utf8.RuneSelf {
+			if r >= 'A' && r <= 'Z' {
+				r += 'a' - 'A'
+			}
+			if (r == '+' || r == '#') && prevTechBase {
+				b.WriteByte(byte(r))
+				prevSpace = false
+				prevCJK = false
+				prevTechBase = true
+				pendingSpace = false
+				continue
+			}
+			if asciiCollapseSep[r] {
+				if !prevSpace && !prevCJK {
+					pendingSpace = true
+				}
+				prevSpace = true
+				prevTechBase = false
+				continue
+			}
+			if pendingSpace {
+				b.WriteByte(' ')
+				pendingSpace = false
+			}
+			b.WriteByte(byte(r))
 			prevSpace = false
 			prevCJK = false
-			prevTechBase = true
+			prevTechBase = IsASCIIAlnum(r)
 			continue
 		}
+		r = unicode.ToLower(r)
 		if unicode.IsSpace(r) || unicode.IsPunct(r) || unicode.IsSymbol(r) {
 			if !prevSpace && !prevCJK {
-				b.WriteByte(' ')
+				pendingSpace = true
 			}
 			prevSpace = true
 			prevTechBase = false
@@ -185,19 +273,87 @@ func CollapseMatchRunes(s string) string {
 			unicode.Is(unicode.Hiragana, r) ||
 			unicode.Is(unicode.Katakana, r) ||
 			unicode.Is(unicode.Hangul, r)
-		if isCJK && prevSpace && b.Len() > 0 {
-			cur := b.String()
-			if strings.HasSuffix(cur, " ") {
-				b.Reset()
-				b.WriteString(strings.TrimSuffix(cur, " "))
+		if pendingSpace {
+			if !isCJK {
+				b.WriteByte(' ')
 			}
+			pendingSpace = false
 		}
 		b.WriteRune(r)
 		prevSpace = false
 		prevCJK = isCJK
-		prevTechBase = IsASCIIAlnum(r)
+		prevTechBase = false
 	}
-	return strings.TrimSpace(SpaceRunRe.ReplaceAllString(b.String(), " "))
+	return b.String()
+}
+
+func collapseMatchASCII(s string) string {
+	// Zero-alloc fast check: true when s is already lowercase canonical match form.
+	clean := true
+	prevSpace := true
+	prevTechBase := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c == '+' || c == '#') && prevTechBase {
+			prevSpace = false
+			prevTechBase = true
+			continue
+		}
+		if c == ' ' {
+			if prevSpace {
+				clean = false
+				break
+			}
+			prevSpace = true
+			prevTechBase = false
+			continue
+		}
+		if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') {
+			prevSpace = false
+			prevTechBase = true
+			continue
+		}
+		clean = false
+		break
+	}
+	if clean && !prevSpace {
+		return s
+	}
+
+	var out strings.Builder
+	out.Grow(len(s))
+	prevSpace = true
+	prevTechBase = false
+	pendingSpace := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if (c == '+' || c == '#') && prevTechBase {
+			out.WriteByte(c)
+			prevSpace = false
+			prevTechBase = true
+			pendingSpace = false
+			continue
+		}
+		if asciiCollapseSep[c] {
+			if !prevSpace {
+				pendingSpace = true
+			}
+			prevSpace = true
+			prevTechBase = false
+			continue
+		}
+		if pendingSpace {
+			out.WriteByte(' ')
+			pendingSpace = false
+		}
+		out.WriteByte(c)
+		prevSpace = false
+		prevTechBase = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+	}
+	return out.String()
 }
 
 // IsASCIIAlnum reports whether r is an ASCII letter or digit.
@@ -214,20 +370,23 @@ func NormalizeTitleForMatch(title string, custom func(string) string) string {
 	}
 	stripped := BookMarkReplacer.Replace(simp)
 
-	withoutBrackets := BracketBlockRe.ReplaceAllStringFunc(stripped, func(block string) string {
-		var inner string
-		runes := []rune(block)
-		if len(runes) >= 2 {
-			inner = strings.TrimSpace(string(runes[1 : len(runes)-1]))
-		}
-		if inner == "" {
+	withoutBrackets := stripped
+	if strings.ContainsAny(stripped, "【[(（") {
+		withoutBrackets = BracketBlockRe.ReplaceAllStringFunc(stripped, func(block string) string {
+			var inner string
+			runes := []rune(block)
+			if len(runes) >= 2 {
+				inner = strings.TrimSpace(string(runes[1 : len(runes)-1]))
+			}
+			if inner == "" {
+				return " "
+			}
+			if CJKVolRe.MatchString(inner) || EnVolRe.MatchString(inner) || inner == "上" || inner == "中" || inner == "下" {
+				return " " + inner + " "
+			}
 			return " "
-		}
-		if CJKVolRe.MatchString(inner) || EnVolRe.MatchString(inner) || inner == "上" || inner == "中" || inner == "下" {
-			return " " + inner + " "
-		}
-		return " "
-	})
+		})
+	}
 
 	candidate := strings.TrimSpace(withoutBrackets)
 	if candidate == "" {
