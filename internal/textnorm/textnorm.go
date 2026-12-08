@@ -15,14 +15,62 @@ import (
 // NormalizerVersion identifies the canonical text normalization and tokenization
 // behavior for downstream cross-version cache keying. Bump whenever normalization
 // tables, volume/edition folding, or match-rune collapsing changes.
-const NormalizerVersion = "textnorm/v1"
+const NormalizerVersion = "textnorm/v2"
+
+func init() {
+	// `乾` only simplifies to `干` inside explicit dry-sense phrases (T2S_PHRASES);
+	// single-rune `乾` (e.g. "乾坤大挪移") must stay unmapped to match TypeScript `cjkNormalize.ts`.
+	delete(tradToSimpRune, '乾')
+}
+
+var t2sPhrases = [][2]string{
+	{"乾乾淨淨", "干干净净"},
+	{"乾乾脆脆", "干干脆脆"},
+	{"乾燥", "干燥"},
+	{"乾淨", "干净"},
+	{"乾杯", "干杯"},
+	{"餅乾", "饼干"},
+	{"乾脆", "干脆"},
+	{"乾旱", "干旱"},
+	{"乾涸", "干涸"},
+	{"乾枯", "干枯"},
+	{"乾糧", "干粮"},
+	{"乾貨", "干货"},
+	{"肉乾", "肉干"},
+	{"葡萄乾", "葡萄干"},
+	{"風乾", "风干"},
+	{"烘乾", "烘干"},
+	{"晾乾", "晾干"},
+	{"擦乾", "擦干"},
+	{"擰乾", "拧干"},
+	{"吸乾", "吸干"},
+	{"抽乾", "抽干"},
+	{"反覆", "反复"},
+	{"回覆", "回复"},
+	{"答覆", "答复"},
+	{"申覆", "申复"},
+	{"函覆", "函复"},
+	{"示覆", "示复"},
+	{"項鍊", "项链"},
+	{"手鍊", "手链"},
+	{"鐵鍊", "铁链"},
+	{"拉鍊", "拉链"},
+	{"金鍊", "金链"},
+	{"銀鍊", "银链"},
+	{"鎖鍊", "锁链"},
+	{"藉口", "借口"},
+	{"憑藉", "凭借"},
+	{"一目瞭然", "一目了然"},
+}
+
+var authorDotCommaReplacer = strings.NewReplacer(".", " ", ",", " ", "·", " ")
 
 var (
 	BracketBlockRe      = regexp.MustCompile(`[【\[（(]([^】\]）)]*)[】\]）)]`)
 	CJKVolRe            = regexp.MustCompile(`第\s*[0-9一二三四五六七八九十百千万两]+\s*[部卷册冊集回季]`)
 	EnVolRe             = regexp.MustCompile(`(?i)\b(?:vol\.?|volume|book|part|pt\.?)\s*([0-9]+|[ivxlcdm]+)\b`)
 	EnVolWordRe         = regexp.MustCompile(`(?i)\b(?:vol\.?|volume)\s*([0-9]+|[ivxlcdm]+)\b`)
-	SplitPartRe         = regexp.MustCompile(`(?:[（(]([上中下])[）)]|\s([上中下])[册部卷]?$)`)
+	SplitPartRe         = regexp.MustCompile(`(?:[（(]([上中下全])[）)]|\s([上中下全])[册部卷]?$)`)
 	EditionTailRe       = regexp.MustCompile(`(?i)(?:精校版?|校[对對]版?|全本|完[结結]版?|未[删刪][节節]版?|[实實][体體]版?|出版版?|珍藏版?|典藏版?|插[图圖]版?|修[订訂]版?|文字版?|排版版?|手打版?|合集|epub|txt|pdf|mobi|azw3?)$`)
 	AuthorLabelPrefixRe = regexp.MustCompile(`(?i)^(?:作\s*者|author)\s*[:：]\s*`)
 	AuthorTagRe         = regexp.MustCompile(`^[【\[（(][^】\]）)]{1,8}[】\]）)]\s*`)
@@ -150,27 +198,43 @@ func FoldFullwidth(s string) string {
 }
 
 // FoldTradToSimp maps Traditional Chinese characters to Simplified Chinese using
-// the built-in OpenCC-derived rune table.
+// the context-sensitive T2S phrase pass followed by the OpenCC-derived rune table.
 func FoldTradToSimp(s string) string {
 	if s == "" || isASCII(s) {
 		return s
 	}
-	changed := false
+	hasPhraseTrigger := false
 	for _, r := range s {
+		if r == '乾' || r == '覆' || r == '鍊' || r == '藉' || r == '瞭' {
+			hasPhraseTrigger = true
+			break
+		}
+	}
+	text := s
+	if hasPhraseTrigger {
+		for i := range t2sPhrases {
+			if strings.Contains(text, t2sPhrases[i][0]) {
+				text = strings.ReplaceAll(text, t2sPhrases[i][0], t2sPhrases[i][1])
+			}
+		}
+	}
+
+	needsRuneMap := false
+	for _, r := range text {
 		if r < utf8.RuneSelf {
 			continue
 		}
 		if _, ok := tradToSimpRune[r]; ok {
-			changed = true
+			needsRuneMap = true
 			break
 		}
 	}
-	if !changed {
-		return s
+	if !needsRuneMap {
+		return text
 	}
 	var b strings.Builder
-	b.Grow(len(s))
-	for _, r := range s {
+	b.Grow(len(text))
+	for _, r := range text {
 		if r < utf8.RuneSelf {
 			b.WriteByte(byte(r))
 			continue
@@ -381,7 +445,7 @@ func NormalizeTitleForMatch(title string, custom func(string) string) string {
 			if inner == "" {
 				return " "
 			}
-			if CJKVolRe.MatchString(inner) || EnVolRe.MatchString(inner) || inner == "上" || inner == "中" || inner == "下" {
+			if CJKVolRe.MatchString(inner) || EnVolRe.MatchString(inner) || inner == "上" || inner == "中" || inner == "下" || inner == "全" {
 				return " " + inner + " "
 			}
 			return " "
@@ -406,27 +470,169 @@ func NormalizeTitleForMatch(title string, custom func(string) string) string {
 	return CollapseMatchRunes(candidate)
 }
 
-// NormalizeAuthorForMatch strips nationality/role tags and junk placeholders and returns a
-// canonical sorted multi-author match key separated by '|'.
-func NormalizeAuthorForMatch(authors []string, custom func(string) string) string {
+func lastNameFirstLangSupported(langCode string) bool {
+	switch langCode {
+	case "ar", "bo", "de", "en", "es", "fr", "hi", "it", "nl", "pl", "pt", "ru", "th", "tr", "uk":
+		return true
+	default:
+		return false
+	}
+}
+
+func isAuthorInitialWord(word string) bool {
+	if len(word) < 2 {
+		return false
+	}
+	runes := []rune(word)
+	if len(runes)%2 != 0 {
+		return false
+	}
+	for i := 0; i < len(runes); i += 2 {
+		if !unicode.IsLetter(runes[i]) || runes[i+1] != '.' {
+			return false
+		}
+	}
+	return true
+}
+
+func isAuthorListConjunction(langCode, word, next string) bool {
+	if next == "" {
+		return false
+	}
+	switch langCode {
+	case "bo", "en":
+		return word == "and"
+	case "de":
+		return word == "und"
+	case "es":
+		if strings.HasPrefix(next, "i") || strings.HasPrefix(next, "I") ||
+			strings.HasPrefix(next, "í") || strings.HasPrefix(next, "Í") ||
+			strings.HasPrefix(next, "hi") || strings.HasPrefix(next, "Hi") ||
+			strings.HasPrefix(next, "HI") || strings.HasPrefix(next, "hí") || strings.HasPrefix(next, "Hí") {
+			return word == "e"
+		}
+		return word == "y"
+	case "fr":
+		return word == "et"
+	case "hi":
+		return word == "और"
+	case "it", "pt":
+		return word == "e"
+	case "nl":
+		return word == "en"
+	case "pl":
+		return word == "i"
+	case "ru":
+		return word == "и"
+	case "tr":
+		return word == "ve"
+	case "uk":
+		return word == "і"
+	default:
+		return false
+	}
+}
+
+// IsLastNameFirst reports whether name represents one person written "Last, First"
+// matching BookRoom-Reader `utils/book.ts:isLastNameFirst`.
+func IsLastNameFirst(name, bookLang string) bool {
+	langCode := strings.TrimSpace(bookLang)
+	if i := strings.IndexByte(langCode, '-'); i >= 0 {
+		langCode = langCode[:i]
+	}
+	langCode = strings.ToLower(langCode)
+	if langCode == "" {
+		langCode = "en"
+	}
+	if !lastNameFirstLangSupported(langCode) {
+		return false
+	}
+	for _, r := range name {
+		if r == '&' ||
+			unicode.Is(unicode.Han, r) ||
+			unicode.Is(unicode.Hiragana, r) ||
+			unicode.Is(unicode.Katakana, r) ||
+			unicode.Is(unicode.Hangul, r) {
+			return false
+		}
+	}
+	first, rest, hasComma := strings.Cut(name, ",")
+	if !hasComma || strings.ContainsRune(rest, ',') {
+		return false
+	}
+	lastWords := strings.Fields(first)
+	givenWords := strings.Fields(rest)
+	if len(lastWords) == 0 || len(lastWords) > 3 || len(givenWords) == 0 || len(givenWords) > 3 {
+		return false
+	}
+	var words [6]string
+	n := copy(words[:], lastWords)
+	n += copy(words[n:], givenWords)
+	for i := 0; i < n-1; i++ {
+		if isAuthorListConjunction(langCode, words[i], words[i+1]) {
+			return false
+		}
+	}
+	return len(lastWords) == 1 || len(givenWords) == 1 || isAuthorInitialWord(givenWords[len(givenWords)-1])
+}
+
+// SplitAuthorSegments splits raw multi-author strings cleanly on separators and commas while keeping
+// single "Last, First" author names intact (`BookRoom-Reader/workGrouping.ts:splitAuthorSegments`).
+func SplitAuthorSegments(raw, lang string) []string {
+	var out []string
+	for _, part := range MultiSepRe.Split(raw, -1) {
+		trimmed := strings.TrimSpace(part)
+		if trimmed == "" {
+			continue
+		}
+		if IsLastNameFirst(trimmed, lang) {
+			out = append(out, trimmed)
+			continue
+		}
+		for _, sub := range strings.Split(trimmed, ",") {
+			if s := strings.TrimSpace(sub); s != "" {
+				out = append(out, s)
+			}
+		}
+	}
+	return out
+}
+
+// NormalizeAuthorForMatchWithLang splits multi-author strings, strips labels/tags/roles, inverts
+// "Last, First" names, and returns a canonical sorted match key separated by '|'.
+func NormalizeAuthorForMatchWithLang(authors []string, lang string, custom func(string) string) string {
 	if len(authors) == 0 {
 		return ""
 	}
 	var parts []string
 	for _, raw := range authors {
-		if IsJunkPlaceholder(raw, custom) {
+		if raw == "" || strings.ContainsAny(raw, "\r\n") || utf8.RuneCountInString(strings.TrimSpace(raw)) > 80 {
 			continue
 		}
-		for _, seg := range MultiSepRe.Split(raw, -1) {
-			simp := NormalizeText(seg, custom)
-			simp = AuthorTagRe.ReplaceAllString(simp, "")
-			simp = AuthorRoleRe.ReplaceAllString(simp, "")
-			simp = strings.TrimSpace(simp)
-			if IsJunkPlaceholder(simp, custom) {
+		for _, seg := range SplitAuthorSegments(raw, lang) {
+			step := NormalizeText(seg, custom)
+			if IsJunkPlaceholder(step, custom) {
 				continue
 			}
-			normed := CollapseMatchRunes(simp)
-			if normed != "" && !slices.Contains(parts, normed) {
+			step = strings.TrimSpace(AuthorLabelPrefixRe.ReplaceAllString(step, ""))
+			step = strings.TrimSpace(AuthorTagRe.ReplaceAllString(step, ""))
+			step = strings.TrimSpace(AuthorRoleRe.ReplaceAllString(step, ""))
+			if IsJunkPlaceholder(step, custom) {
+				continue
+			}
+			if IsLastNameFirst(step, lang) {
+				if last, given, ok := strings.Cut(step, ","); ok {
+					last, given = strings.TrimSpace(last), strings.TrimSpace(given)
+					if last != "" && given != "" {
+						step = given + " " + last
+					}
+				}
+			}
+			normed := CollapseMatchRunes(authorDotCommaReplacer.Replace(step))
+			if normed == "" || utf8.RuneCountInString(normed) > 60 || IsJunkPlaceholder(normed, custom) {
+				continue
+			}
+			if !slices.Contains(parts, normed) {
 				parts = append(parts, normed)
 			}
 		}
@@ -436,6 +642,12 @@ func NormalizeAuthorForMatch(authors []string, custom func(string) string) strin
 	}
 	slices.Sort(parts)
 	return strings.Join(parts, "|")
+}
+
+// NormalizeAuthorForMatch strips nationality/role tags and junk placeholders, inverts "Last, First"
+// names, and returns a canonical sorted multi-author match key separated by '|'.
+func NormalizeAuthorForMatch(authors []string, custom func(string) string) string {
+	return NormalizeAuthorForMatchWithLang(authors, "", custom)
 }
 
 // NormalizeISBN validates an ISBN-10 or ISBN-13 (hyphens and spaces allowed) and returns

@@ -37,8 +37,14 @@ func foldTradToSimpRef(s string) string {
 	if s == "" {
 		return ""
 	}
-	changed := false
-	for _, r := range s {
+	text := s
+	for i := range t2sPhrases {
+		if strings.Contains(text, t2sPhrases[i][0]) {
+			text = strings.ReplaceAll(text, t2sPhrases[i][0], t2sPhrases[i][1])
+		}
+	}
+	changed := text != s
+	for _, r := range text {
 		if _, ok := tradToSimpRune[r]; ok {
 			changed = true
 			break
@@ -48,8 +54,8 @@ func foldTradToSimpRef(s string) string {
 		return s
 	}
 	var b strings.Builder
-	b.Grow(len(s))
-	for _, r := range s {
+	b.Grow(len(text))
+	for _, r := range text {
 		if simp, ok := tradToSimpRune[r]; ok {
 			b.WriteRune(simp)
 		} else {
@@ -239,7 +245,7 @@ func TestTextnormFastPathAllocs(t *testing.T) {
 			t.Fatalf("CollapseMatchRunes(%q) allocs = %v, want 0", s, n)
 		}
 	}
-	for _, s := range []string{"三体", "《诡秘之主》", "刘慈欣"} {
+	for _, s := range []string{"三体", "《诡秘之主》", "刘慈欣", "乾坤大挪移"} {
 		if n := testing.AllocsPerRun(50, func() { _ = FoldFullwidth(s) }); n != 0 {
 			t.Fatalf("FoldFullwidth(%q) allocs = %v, want 0", s, n)
 		}
@@ -253,8 +259,69 @@ func TestTextnormFastPathAllocs(t *testing.T) {
 	if allocs := testing.AllocsPerRun(20, func() { _ = CollapseMatchRunes(longMixed) }); allocs > 2 {
 		t.Fatalf("CollapseMatchRunes(longMixed) allocs = %v, want <= 2 (O(N) single pass)", allocs)
 	}
-	if NormalizerVersion == "" {
-		t.Fatal("NormalizerVersion must be non-empty")
+	if NormalizerVersion != "textnorm/v2" {
+		t.Fatalf("NormalizerVersion = %q, want %q", NormalizerVersion, "textnorm/v2")
+	}
+}
+
+func TestINV24TSParityHelpers(t *testing.T) {
+	t2sCases := []struct {
+		in, want string
+	}{
+		{"乾乾淨淨", "干干净净"},
+		{"乾乾脆脆", "干干脆脆"},
+		{"風乾肉乾葡萄乾", "风干肉干葡萄干"},
+		{"乾坤大挪移", "乾坤大挪移"},
+		{"反覆覆蓋與回覆答覆申覆函覆示覆", "反复覆盖与回复答复申复函复示复"},
+		{"項鍊手鍊鐵鍊拉鍊金鍊銀鍊鎖鍊與修鍊", "项链手链铁链拉链金链银链锁链与修炼"},
+		{"藉口與憑藉", "借口与凭借"},
+		{"一目瞭然與瞭望", "一目了然与瞭望"},
+		{"金庸 著", "金庸 著"},
+	}
+	for _, tc := range t2sCases {
+		if got := FoldTradToSimp(tc.in); got != tc.want {
+			t.Fatalf("FoldTradToSimp(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+
+	if got := NormalizeTitleForMatch("白夜行（全）", nil); got != "白夜行全" {
+		t.Fatalf("NormalizeTitleForMatch(白夜行（全）) = %q", got)
+	}
+	if got := NormalizeTitleForMatch("《三體》【精校版】(全本)", nil); got != "三体" {
+		t.Fatalf("NormalizeTitleForMatch(全本 bracket) = %q", got)
+	}
+
+	lnfCases := []struct {
+		name, lang string
+		want       bool
+	}{
+		{"Hale, Tessa", "en", true},
+		{"Le Guin, Ursula K.", "", true},
+		{"von Neumann, John", "de", true},
+		{"John Smith, Jane Doe", "en", false},
+		{"Alice, Bob and Carol", "en", false},
+		{"Alice, Bob y Carlos", "es", false},
+		{"Alice, Bob e Isabel", "es", false},
+		{"Alice, Bob y Isabel", "es", true}, // "y Isabel" is not Spanish conjunction ("e Isabel")
+		{"张三, 李四", "zh", false},
+		{"Austen, Jane & Bronte", "en", false},
+		{"[英] Austen, Jane", "en", false},
+		{"Hale, Tessa", "ml", false}, // non-lastname-first language
+	}
+	for _, tc := range lnfCases {
+		if got := IsLastNameFirst(tc.name, tc.lang); got != tc.want {
+			t.Fatalf("IsLastNameFirst(%q, %q) = %v, want %v", tc.name, tc.lang, got, tc.want)
+		}
+	}
+
+	if got := NormalizeAuthorForMatch([]string{"Le Guin, Ursula K."}, nil); got != "ursula k le guin" {
+		t.Fatalf("NormalizeAuthorForMatch(Le Guin) = %q", got)
+	}
+	if got := NormalizeAuthorForMatch([]string{"John Smith, Jane Doe"}, nil); got != "jane doe|john smith" {
+		t.Fatalf("NormalizeAuthorForMatch(comma split) = %q", got)
+	}
+	if got := NormalizeAuthorForMatch([]string{"作者：［英］Jane Austen 著"}, nil); got != "jane austen" {
+		t.Fatalf("NormalizeAuthorForMatch(prefix+tag+role) = %q", got)
 	}
 }
 

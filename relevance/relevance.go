@@ -277,7 +277,7 @@ func (s *Scorer) scrubAuthorListUncached(authors []string) []string {
 		if s.isJunkPlaceholder(trimmedRaw) || strings.ContainsAny(trimmedRaw, "\r\n") || utf8.RuneCountInString(trimmedRaw) > 60 {
 			continue
 		}
-		for _, seg := range textnorm.MultiSepRe.Split(trimmedRaw, -1) {
+		for _, seg := range textnorm.SplitAuthorSegments(trimmedRaw, "") {
 			step1 := s.scrubPlaceholder(seg)
 			clean := s.scrubPlaceholder(textnorm.AuthorLabelPrefixRe.ReplaceAllString(step1, ""))
 			if clean == "" || utf8.RuneCountInString(clean) > 30 {

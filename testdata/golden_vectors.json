@@ -57,6 +57,18 @@
       "expectedWorkKey": "work:白夜行下::东野圭吾::part:下"
     },
     {
+      "name": "cjk-split-part-all-parens",
+      "title": "白夜行（全）",
+      "authors": ["东野圭吾"],
+      "expectedWorkKey": "work:白夜行全::东野圭吾::part:全"
+    },
+    {
+      "name": "cjk-split-part-all-suffix",
+      "title": "三体 全册",
+      "authors": ["刘慈欣"],
+      "expectedWorkKey": "work:三体全册::刘慈欣::part:全"
+    },
+    {
       "name": "en-vol-abbreviated",
       "title": "Dune (Vol. 1)",
       "authors": ["Frank Herbert"],
@@ -99,6 +111,18 @@
       "title": "Good Omens",
       "authors": ["Neil Gaiman & Terry Pratchett"],
       "expectedWorkKey": "work:good omens::neil gaiman|terry pratchett"
+    },
+    {
+      "name": "author-comma-last-first-inverted",
+      "title": "The Left Hand of Darkness",
+      "authors": ["Le Guin, Ursula K."],
+      "expectedWorkKey": "work:the left hand of darkness::ursula k le guin"
+    },
+    {
+      "name": "author-comma-multi-authors-split",
+      "title": "Collaborative Work",
+      "authors": ["John Smith, Jane Doe"],
+      "expectedWorkKey": "work:collaborative work::jane doe|john smith"
     },
     {
       "name": "tech-suffix-cpp",
@@ -194,6 +218,36 @@
       "name": "ascii-preserved",
       "input": "Harry Potter and the Philosopher's Stone",
       "expected": "Harry Potter and the Philosopher's Stone"
+    },
+    {
+      "name": "context-qian-positive",
+      "input": "乾淨乾燥乾杯餅乾",
+      "expected": "干净干燥干杯饼干"
+    },
+    {
+      "name": "context-qian-kun-preserved",
+      "input": "乾坤大挪移",
+      "expected": "乾坤大挪移"
+    },
+    {
+      "name": "context-fu-phrases-and-cover",
+      "input": "反覆覆蓋與回覆答覆",
+      "expected": "反复覆盖与回复答复"
+    },
+    {
+      "name": "context-lian-chain-vs-cultivate",
+      "input": "項鍊與修鍊",
+      "expected": "项链与修炼"
+    },
+    {
+      "name": "context-jie-phrases",
+      "input": "藉口與憑藉",
+      "expected": "借口与凭借"
+    },
+    {
+      "name": "context-liao-phrases-and-watch",
+      "input": "一目瞭然與瞭望",
+      "expected": "一目了然与瞭望"
     }
   ],
   "partialMd5": [
