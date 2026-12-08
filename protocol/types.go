@@ -235,6 +235,7 @@ type Book struct {
 	OriginalFilename   string           `json:"originalFilename,omitempty"`
 	Files              []BookFile       `json:"files,omitempty"`
 	HasCover           bool             `json:"hasCover"`
+	CoverHash          string           `json:"coverHash,omitempty"`
 	ISBN               string           `json:"isbn,omitempty"`
 	Description        string           `json:"description,omitempty"`
 	Publisher          string           `json:"publisher,omitempty"`
