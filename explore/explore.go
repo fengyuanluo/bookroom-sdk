@@ -61,183 +61,161 @@ func (k RawKind) EffectiveStyle() protocol.FlexChildStyle {
 	return DefaultFlexChildStyle()
 }
 
+type flexScalar[T any] struct {
+	set bool
+	val T
+}
+
+func unmarshalFlex[T any](data []byte, typeName string, parseStr func(string) (T, bool, error), parseRaw func([]byte) (T, bool, error)) (T, bool, error) {
+	var zero T
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return zero, false, nil
+	}
+	if trimmed[0] == '"' {
+		var s string
+		if err := json.Unmarshal(trimmed, &s); err != nil {
+			return zero, false, err
+		}
+		return parseStr(s)
+	}
+	if v, ok, err := parseRaw(trimmed); err != nil {
+		return zero, false, err
+	} else if ok {
+		return v, true, nil
+	}
+	return zero, false, fmt.Errorf("explore: cannot coerce %s into %s", string(trimmed), typeName)
+}
+
+func parseTrimmedScalar[T any](s string, parse func(string) (T, error)) (T, bool, error) {
+	var zero T
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return zero, false, nil
+	}
+	v, err := parse(s)
+	if err != nil {
+		return zero, false, err
+	}
+	return v, true, nil
+}
+
 type flexString string
 
 func (fs *flexString) UnmarshalJSON(data []byte) error {
-	trimmed := bytes.TrimSpace(data)
-	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
-		*fs = ""
-		return nil
-	}
-	if trimmed[0] == '"' {
-		var s string
-		if err := json.Unmarshal(trimmed, &s); err != nil {
-			return err
-		}
-		*fs = flexString(s)
-		return nil
-	}
-	if bytes.Equal(trimmed, []byte("true")) {
-		*fs = "true"
-		return nil
-	}
-	if bytes.Equal(trimmed, []byte("false")) {
-		*fs = "false"
-		return nil
-	}
-	if trimmed[0] == '-' || (trimmed[0] >= '0' && trimmed[0] <= '9') {
-		var num json.Number
-		dec := json.NewDecoder(bytes.NewReader(trimmed))
-		dec.UseNumber()
-		if err := dec.Decode(&num); err == nil {
-			var extra any
-			if dec.Decode(&extra) == io.EOF {
-				*fs = flexString(num.String())
-				return nil
+	val, _, err := unmarshalFlex(data, "string",
+		func(s string) (string, bool, error) { return s, true, nil },
+		func(trimmed []byte) (string, bool, error) {
+			switch {
+			case bytes.Equal(trimmed, []byte("true")):
+				return "true", true, nil
+			case bytes.Equal(trimmed, []byte("false")):
+				return "false", true, nil
+			case trimmed[0] == '-' || (trimmed[0] >= '0' && trimmed[0] <= '9'):
+				var num json.Number
+				dec := json.NewDecoder(bytes.NewReader(trimmed))
+				dec.UseNumber()
+				if err := dec.Decode(&num); err == nil {
+					var extra any
+					if dec.Decode(&extra) == io.EOF {
+						return num.String(), true, nil
+					}
+				}
 			}
-		}
-	}
-	return fmt.Errorf("explore: cannot coerce %s into string", string(trimmed))
-}
-
-type flexFloat64 struct {
-	set bool
-	val float64
-}
-
-func (ff *flexFloat64) UnmarshalJSON(data []byte) error {
-	trimmed := bytes.TrimSpace(data)
-	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
-		ff.set = false
-		return nil
-	}
-	if trimmed[0] == '"' {
-		var s string
-		if err := json.Unmarshal(trimmed, &s); err != nil {
-			return err
-		}
-		s = strings.TrimSpace(s)
-		if s == "" {
-			ff.set = false
-			return nil
-		}
-		v, err := strconv.ParseFloat(s, 64)
-		if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
-			return fmt.Errorf("explore: invalid float string %q", s)
-		}
-		ff.set = true
-		ff.val = v
-		return nil
-	}
-	var v float64
-	if err := json.Unmarshal(trimmed, &v); err != nil {
+			return "", false, nil
+		},
+	)
+	if err != nil {
 		return err
 	}
-	if math.IsNaN(v) || math.IsInf(v, 0) {
-		return errors.New("explore: invalid float value")
-	}
-	ff.set = true
-	ff.val = v
+	*fs = flexString(val)
 	return nil
 }
 
-type flexInt struct {
-	set bool
-	val int
+type flexFloat64 struct{ flexScalar[float64] }
+
+func (ff *flexFloat64) UnmarshalJSON(data []byte) error {
+	val, ok, err := unmarshalFlex(data, "float",
+		func(s string) (float64, bool, error) {
+			return parseTrimmedScalar(s, func(t string) (float64, error) {
+				v, err := strconv.ParseFloat(t, 64)
+				if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
+					return 0, fmt.Errorf("explore: invalid float string %q", t)
+				}
+				return v, nil
+			})
+		},
+		func(trimmed []byte) (float64, bool, error) {
+			var v float64
+			if err := json.Unmarshal(trimmed, &v); err != nil {
+				return 0, false, err
+			}
+			if math.IsNaN(v) || math.IsInf(v, 0) {
+				return 0, false, errors.New("explore: invalid float value")
+			}
+			return v, true, nil
+		},
+	)
+	if err != nil {
+		return err
+	}
+	ff.set, ff.val = ok, val
+	return nil
 }
+
+type flexInt struct{ flexScalar[int] }
 
 func (fi *flexInt) UnmarshalJSON(data []byte) error {
-	trimmed := bytes.TrimSpace(data)
-	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
-		fi.set = false
-		return nil
+	val, ok, err := unmarshalFlex(data, "int",
+		func(s string) (int, bool, error) { return parseTrimmedScalar(s, strconv.Atoi) },
+		func(trimmed []byte) (int, bool, error) {
+			var v int
+			if err := json.Unmarshal(trimmed, &v); err == nil {
+				return v, true, nil
+			}
+			var f float64
+			if err := json.Unmarshal(trimmed, &f); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) && math.Trunc(f) == f && f >= float64(math.MinInt) && f <= float64(math.MaxInt) {
+				return int(f), true, nil
+			}
+			return 0, false, nil
+		},
+	)
+	if err != nil {
+		return err
 	}
-	if trimmed[0] == '"' {
-		var s string
-		if err := json.Unmarshal(trimmed, &s); err != nil {
-			return err
-		}
-		s = strings.TrimSpace(s)
-		if s == "" {
-			fi.set = false
-			return nil
-		}
-		v, err := strconv.Atoi(s)
-		if err != nil {
-			return err
-		}
-		fi.set = true
-		fi.val = v
-		return nil
-	}
-	var v int
-	if err := json.Unmarshal(trimmed, &v); err == nil {
-		fi.set = true
-		fi.val = v
-		return nil
-	}
-	var f float64
-	if err := json.Unmarshal(trimmed, &f); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) && math.Trunc(f) == f && f >= float64(math.MinInt) && f <= float64(math.MaxInt) {
-		fi.set = true
-		fi.val = int(f)
-		return nil
-	}
-	return fmt.Errorf("explore: cannot coerce %s into int", string(trimmed))
+	fi.set, fi.val = ok, val
+	return nil
 }
 
-type flexBool struct {
-	set bool
-	val bool
-}
+type flexBool struct{ flexScalar[bool] }
 
 func (fb *flexBool) UnmarshalJSON(data []byte) error {
-	trimmed := bytes.TrimSpace(data)
-	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
-		fb.set = false
-		return nil
+	val, ok, err := unmarshalFlex(data, "bool",
+		func(s string) (bool, bool, error) { return parseTrimmedScalar(s, strconv.ParseBool) },
+		func(trimmed []byte) (bool, bool, error) {
+			if bytes.Equal(trimmed, []byte("true")) {
+				return true, true, nil
+			}
+			if bytes.Equal(trimmed, []byte("false")) {
+				return false, true, nil
+			}
+			var n float64
+			if err := json.Unmarshal(trimmed, &n); err == nil {
+				if n == 0 {
+					return false, true, nil
+				}
+				if n == 1 {
+					return true, true, nil
+				}
+			}
+			return false, false, nil
+		},
+	)
+	if err != nil {
+		return err
 	}
-	if bytes.Equal(trimmed, []byte("true")) {
-		fb.set = true
-		fb.val = true
-		return nil
-	}
-	if bytes.Equal(trimmed, []byte("false")) {
-		fb.set = true
-		fb.val = false
-		return nil
-	}
-	if trimmed[0] == '"' {
-		var s string
-		if err := json.Unmarshal(trimmed, &s); err != nil {
-			return err
-		}
-		s = strings.TrimSpace(s)
-		if s == "" {
-			fb.set = false
-			return nil
-		}
-		v, err := strconv.ParseBool(s)
-		if err != nil {
-			return err
-		}
-		fb.set = true
-		fb.val = v
-		return nil
-	}
-	var n float64
-	if err := json.Unmarshal(trimmed, &n); err == nil {
-		if n == 0 {
-			fb.set = true
-			fb.val = false
-			return nil
-		}
-		if n == 1 {
-			fb.set = true
-			fb.val = true
-			return nil
-		}
-	}
-	return fmt.Errorf("explore: cannot coerce %s into bool", string(trimmed))
+	fb.set, fb.val = ok, val
+	return nil
 }
 
 type rawStyleJSON struct {

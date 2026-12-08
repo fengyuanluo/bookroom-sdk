@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/fengyuanluo/bookroom-sdk/ndjson"
+	"github.com/fengyuanluo/bookroom-sdk/netutil"
 	"github.com/fengyuanluo/bookroom-sdk/protocol"
 )
 
@@ -153,8 +154,7 @@ func New(baseURL string, opts ...Option) (*Client, error) {
 		streamIdleTimeout: defaultStreamIdleTimeout,
 	}
 	c.httpClient = &http.Client{
-		Transport:     transport,
-		CheckRedirect: c.checkRedirect,
+		Transport: transport,
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -162,7 +162,12 @@ func New(baseURL string, opts ...Option) (*Client, error) {
 		}
 	}
 	if c.httpClient.CheckRedirect == nil {
-		c.httpClient.CheckRedirect = c.checkRedirect
+		c.httpClient.CheckRedirect = netutil.RedirectPolicy{
+			MaxRedirects:               9,
+			BlockCredentialedDowngrade: true,
+			BlockCrossOriginBody:       true,
+			StripHeadersOnCrossOrigin:  c.headerKeys(),
+		}.CheckFunc()
 	}
 	return c, nil
 }
@@ -333,9 +338,6 @@ func (c *Client) GetExploreCatalog(ctx context.Context) (protocol.ExploreCatalog
 
 // GetExploreKinds fetches GET /api/v1/explore/sources/{sourceId}/kinds.
 func (c *Client) GetExploreKinds(ctx context.Context, sourceID string, opts ...ExploreKindsOption) (protocol.ExploreKindsResponse, error) {
-	if err := validateIDSegment("sourceID", sourceID); err != nil {
-		return protocol.ExploreKindsResponse{}, err
-	}
 	var cfg exploreKindsConfig
 	for _, opt := range opts {
 		if opt != nil {
@@ -347,7 +349,9 @@ func (c *Client) GetExploreKinds(ctx context.Context, sourceID string, opts ...E
 		query = url.Values{"refresh": {strconv.FormatBool(*cfg.refresh)}}
 	}
 	var out protocol.ExploreKindsResponse
-	err := c.getJSON(ctx, "/api/v1/explore/sources/"+url.PathEscape(sourceID)+"/kinds", query, &out)
+	err := c.getIDJSON(ctx, "sourceID", sourceID, func(esc string) string {
+		return "/api/v1/explore/sources/" + esc + "/kinds"
+	}, query, &out)
 	return out, err
 }
 
@@ -370,13 +374,8 @@ func (c *Client) RunExploreAction(ctx context.Context, sourceID string, req prot
 	if err != nil {
 		return protocol.ExploreActionResponse{}, err
 	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode >= 400 {
-		return protocol.ExploreActionResponse{}, decodeProblem(resp)
-	}
 	var out protocol.ExploreActionResponse
-	if err := decodeJSONResponse(resp, "ExploreActionResponse", &out); err != nil {
+	if err := decodeCheckedJSON(resp, "ExploreActionResponse", &out); err != nil {
 		return protocol.ExploreActionResponse{}, err
 	}
 	return out, nil
@@ -391,22 +390,27 @@ func (c *Client) ExploreBooks(ctx context.Context, q protocol.ExploreBooksQuery)
 
 // GetBookDetail fetches GET /api/v1/books/{id}.
 func (c *Client) GetBookDetail(ctx context.Context, id string) (protocol.Book, error) {
-	if err := validateIDSegment("book id", id); err != nil {
-		return protocol.Book{}, err
-	}
 	var out protocol.Book
-	err := c.getJSON(ctx, "/api/v1/books/"+url.PathEscape(id), nil, &out)
+	err := c.getIDJSON(ctx, "book id", id, func(esc string) string {
+		return "/api/v1/books/" + esc
+	}, nil, &out)
 	return out, err
 }
 
 // ListBookSources fetches GET /api/v1/books/{id}/sources.
 func (c *Client) ListBookSources(ctx context.Context, id string) (protocol.BookSourcesResponse, error) {
-	if err := validateIDSegment("book id", id); err != nil {
-		return protocol.BookSourcesResponse{}, err
-	}
 	var out protocol.BookSourcesResponse
-	err := c.getJSON(ctx, "/api/v1/books/"+url.PathEscape(id)+"/sources", nil, &out)
+	err := c.getIDJSON(ctx, "book id", id, func(esc string) string {
+		return "/api/v1/books/" + esc + "/sources"
+	}, nil, &out)
 	return out, err
+}
+
+func (c *Client) getIDJSON(ctx context.Context, field, id string, pathFn func(escapedID string) string, query url.Values, dst any) error {
+	if err := validateIDSegment(field, id); err != nil {
+		return err
+	}
+	return c.getJSON(ctx, pathFn(url.PathEscape(id)), query, dst)
 }
 
 func (c *Client) getJSON(ctx context.Context, path string, query url.Values, dst any) error {
@@ -417,12 +421,15 @@ func (c *Client) getJSON(ctx context.Context, path string, query url.Values, dst
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
+	return decodeCheckedJSON(resp, path, dst)
+}
 
+func decodeCheckedJSON(resp *http.Response, label string, dst any) error {
+	defer resp.Body.Close()
 	if resp.StatusCode >= 400 {
 		return decodeProblem(resp)
 	}
-	return decodeJSONResponse(resp, path, dst)
+	return decodeJSONResponse(resp, label, dst)
 }
 
 func withDefaultTimeout(ctx context.Context) (context.Context, context.CancelFunc) {
@@ -493,67 +500,15 @@ func decodeJSONResponse(resp *http.Response, label string, dst any) error {
 	return nil
 }
 
-func (c *Client) checkRedirect(req *http.Request, via []*http.Request) error {
-	if len(via) >= 10 {
-		return errors.New("stopped after 10 redirects")
-	}
-	if len(via) == 0 {
+func (c *Client) headerKeys() []string {
+	if len(c.headers) == 0 {
 		return nil
 	}
-	prev := via[len(via)-1]
-	if strings.EqualFold(prev.URL.Scheme, "https") && strings.EqualFold(req.URL.Scheme, "http") {
-		if c.hasSensitiveOrCustomHeaders(prev, req) {
-			return errors.New("client: refusing https to http redirect with credentials or custom headers")
-		}
-	}
-	if !sameOrigin(via[0].URL, req.URL) || !sameOrigin(prev.URL, req.URL) {
-		if req.Method == http.MethodPost && (req.Body != nil || req.GetBody != nil) {
-			return errors.New("client: refusing cross-origin POST redirect")
-		}
-		req.Header.Del("Authorization")
-		req.Header.Del("Proxy-Authorization")
-		req.Header.Del("Cookie")
-		for k := range c.headers {
-			req.Header.Del(k)
-		}
-	}
-	return nil
-}
-
-func (c *Client) hasSensitiveOrCustomHeaders(prev, req *http.Request) bool {
-	for _, h := range []string{"Authorization", "Proxy-Authorization", "Cookie"} {
-		if prev.Header.Get(h) != "" || req.Header.Get(h) != "" {
-			return true
-		}
-	}
+	keys := make([]string, 0, len(c.headers))
 	for k := range c.headers {
-		if prev.Header.Get(k) != "" || req.Header.Get(k) != "" {
-			return true
-		}
+		keys = append(keys, k)
 	}
-	return false
-}
-
-func sameOrigin(a, b *url.URL) bool {
-	if a == nil || b == nil {
-		return false
-	}
-	return strings.EqualFold(a.Scheme, b.Scheme) &&
-		strings.EqualFold(a.Hostname(), b.Hostname()) &&
-		effectivePort(a) == effectivePort(b)
-}
-
-func effectivePort(u *url.URL) string {
-	if p := u.Port(); p != "" {
-		return p
-	}
-	if strings.EqualFold(u.Scheme, "https") {
-		return "443"
-	}
-	if strings.EqualFold(u.Scheme, "http") {
-		return "80"
-	}
-	return ""
+	return keys
 }
 
 func (c *Client) doWithRetry(ctx context.Context, method, path string, query url.Values, body io.Reader, accept string) (*http.Response, error) {

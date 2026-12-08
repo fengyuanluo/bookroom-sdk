@@ -404,10 +404,18 @@ func (s *server) handleSearchBooks(w http.ResponseWriter, r *http.Request) {
 	s.writeNotImplemented(w, r, "book search not implemented")
 }
 
-func (s *server) handleGetBookDetail(w http.ResponseWriter, r *http.Request) {
-	id, ok := validPathParam(r.PathValue("id"))
+func (s *server) requirePathParam(w http.ResponseWriter, r *http.Request, param, invalidDetail string) (string, bool) {
+	v, ok := validPathParam(r.PathValue(param))
 	if !ok {
-		s.writeError(w, r, fmt.Errorf("%w: invalid book id", ErrBadRequest))
+		s.writeError(w, r, fmt.Errorf("%w: %s", ErrBadRequest, invalidDetail))
+		return "", false
+	}
+	return v, true
+}
+
+func (s *server) handleGetBookDetail(w http.ResponseWriter, r *http.Request) {
+	id, ok := s.requirePathParam(w, r, "id", "invalid book id")
+	if !ok {
 		return
 	}
 	dp, implemented := s.impl.(BookDetailProvider)
@@ -424,9 +432,8 @@ func (s *server) handleGetBookDetail(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *server) handleListBookSources(w http.ResponseWriter, r *http.Request) {
-	id, ok := validPathParam(r.PathValue("id"))
+	id, ok := s.requirePathParam(w, r, "id", "invalid book id")
 	if !ok {
-		s.writeError(w, r, fmt.Errorf("%w: invalid book id", ErrBadRequest))
 		return
 	}
 	sp, implemented := s.impl.(BookSourcesProvider)
@@ -446,9 +453,8 @@ func (s *server) handleListBookSources(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *server) handleGetBookCover(w http.ResponseWriter, r *http.Request) {
-	id, ok := validPathParam(r.PathValue("id"))
+	id, ok := s.requirePathParam(w, r, "id", "invalid book id")
 	if !ok {
-		s.writeError(w, r, fmt.Errorf("%w: invalid book id", ErrBadRequest))
 		return
 	}
 	cp, implemented := s.impl.(BookCoverProvider)
@@ -484,9 +490,8 @@ func (s *server) handleGetBookCover(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *server) handleGetBookFile(w http.ResponseWriter, r *http.Request) {
-	id, ok := validPathParam(r.PathValue("id"))
+	id, ok := s.requirePathParam(w, r, "id", "invalid book id")
 	if !ok {
-		s.writeError(w, r, fmt.Errorf("%w: invalid book id", ErrBadRequest))
 		return
 	}
 	fp, implemented := s.impl.(BookFileProvider)
@@ -500,17 +505,7 @@ func (s *server) handleGetBookFile(w http.ResponseWriter, r *http.Request) {
 	if format != "" {
 		parsedFmt, valid := protocol.ParseBookFormat(format)
 		if !valid {
-			s.writeError(w, r, protocol.Problem{
-				Type:   "urn:bookroom:problem:" + protocol.ProblemCodeValidationFailed,
-				Title:  http.StatusText(http.StatusBadRequest),
-				Status: http.StatusBadRequest,
-				Code:   protocol.ProblemCodeValidationFailed,
-				Detail: "unsupported format parameter",
-				FieldErrors: []protocol.FieldError{{
-					Field:   "format",
-					Message: "invalid BookFormat",
-				}},
-			})
+			s.writeError(w, r, validationError("unsupported format parameter", "format", "invalid BookFormat"))
 			return
 		}
 		format = string(parsedFmt)
@@ -601,9 +596,8 @@ func (s *server) handleGetExploreCatalog(w http.ResponseWriter, r *http.Request)
 }
 
 func (s *server) handleGetExploreKinds(w http.ResponseWriter, r *http.Request) {
-	sourceID, ok := validPathParam(r.PathValue("sourceId"))
+	sourceID, ok := s.requirePathParam(w, r, "sourceId", "invalid sourceId")
 	if !ok {
-		s.writeError(w, r, fmt.Errorf("%w: invalid sourceId", ErrBadRequest))
 		return
 	}
 	ep, hasEP := s.impl.(ExploreProvider)
@@ -617,17 +611,7 @@ func (s *server) handleGetExploreKinds(w http.ResponseWriter, r *http.Request) {
 	if rawRefresh := strings.TrimSpace(r.URL.Query().Get("refresh")); rawRefresh != "" {
 		parsed, err := strconv.ParseBool(rawRefresh)
 		if err != nil {
-			s.writeError(w, r, protocol.Problem{
-				Type:   "urn:bookroom:problem:" + protocol.ProblemCodeValidationFailed,
-				Title:  http.StatusText(http.StatusBadRequest),
-				Status: http.StatusBadRequest,
-				Code:   protocol.ProblemCodeValidationFailed,
-				Detail: "invalid refresh parameter",
-				FieldErrors: []protocol.FieldError{{
-					Field:   "refresh",
-					Message: "must be a boolean",
-				}},
-			})
+			s.writeError(w, r, validationError("invalid refresh parameter", "refresh", "must be a boolean"))
 			return
 		}
 		refresh = parsed
@@ -663,9 +647,8 @@ const (
 )
 
 func (s *server) handleRunExploreAction(w http.ResponseWriter, r *http.Request) {
-	sourceID, ok := validPathParam(r.PathValue("sourceId"))
+	sourceID, ok := s.requirePathParam(w, r, "sourceId", "invalid sourceId")
 	if !ok {
-		s.writeError(w, r, fmt.Errorf("%w: invalid sourceId", ErrBadRequest))
 		return
 	}
 	ah, implemented := s.impl.(ExploreActionHandler)
@@ -756,6 +739,22 @@ func (s *server) writeError(w http.ResponseWriter, r *http.Request, err error) {
 	protocol.WriteProblem(w, s.toProblem(r, err))
 }
 
+var sentinelProblemMappings = []struct {
+	err       error
+	status    int
+	code      string
+	retryable bool
+}{
+	{ErrBadRequest, http.StatusBadRequest, protocol.ProblemCodeBadRequest, false},
+	{ErrUnauthorized, http.StatusUnauthorized, protocol.ProblemCodeUnauthorized, false},
+	{ErrForbidden, http.StatusForbidden, protocol.ProblemCodeForbidden, false},
+	{ErrNotFound, http.StatusNotFound, protocol.ProblemCodeNotFound, false},
+	{ErrTooLarge, http.StatusRequestEntityTooLarge, protocol.ProblemCodeTooLarge, false},
+	{ErrUnsupportedMedia, http.StatusUnsupportedMediaType, protocol.ProblemCodeUnsupportedMedia, false},
+	{ErrRateLimited, http.StatusTooManyRequests, protocol.ProblemCodeRateLimited, true},
+	{ErrNotImplemented, http.StatusNotImplemented, protocol.ProblemCodeNotImplemented, false},
+}
+
 func (s *server) toProblem(r *http.Request, err error) protocol.Problem {
 	var prob protocol.Problem
 	if errors.As(err, &prob) {
@@ -785,25 +784,15 @@ func (s *server) toProblem(r *http.Request, err error) protocol.Problem {
 		inst = r.URL.Path
 	}
 	var maxErr *http.MaxBytesError
-	switch {
-	case errors.As(err, &maxErr):
+	if errors.As(err, &maxErr) {
 		return newProblem(http.StatusRequestEntityTooLarge, protocol.ProblemCodeTooLarge, "request body too large", inst, false)
-	case errors.Is(err, ErrBadRequest):
-		return newProblem(http.StatusBadRequest, protocol.ProblemCodeBadRequest, err.Error(), inst, false)
-	case errors.Is(err, ErrUnauthorized):
-		return newProblem(http.StatusUnauthorized, protocol.ProblemCodeUnauthorized, err.Error(), inst, false)
-	case errors.Is(err, ErrForbidden):
-		return newProblem(http.StatusForbidden, protocol.ProblemCodeForbidden, err.Error(), inst, false)
-	case errors.Is(err, ErrNotFound):
-		return newProblem(http.StatusNotFound, protocol.ProblemCodeNotFound, err.Error(), inst, false)
-	case errors.Is(err, ErrTooLarge):
-		return newProblem(http.StatusRequestEntityTooLarge, protocol.ProblemCodeTooLarge, err.Error(), inst, false)
-	case errors.Is(err, ErrUnsupportedMedia):
-		return newProblem(http.StatusUnsupportedMediaType, protocol.ProblemCodeUnsupportedMedia, err.Error(), inst, false)
-	case errors.Is(err, ErrRateLimited):
-		return newProblem(http.StatusTooManyRequests, protocol.ProblemCodeRateLimited, err.Error(), inst, true)
-	case errors.Is(err, ErrNotImplemented):
-		return newProblem(http.StatusNotImplemented, protocol.ProblemCodeNotImplemented, err.Error(), inst, false)
+	}
+	for _, m := range sentinelProblemMappings {
+		if errors.Is(err, m.err) {
+			return newProblem(m.status, m.code, err.Error(), inst, m.retryable)
+		}
+	}
+	switch {
 	case errors.Is(err, context.DeadlineExceeded):
 		return newProblem(http.StatusGatewayTimeout, protocol.ProblemCodeTimeout, "request deadline exceeded", inst, true)
 	case errors.Is(err, context.Canceled):
@@ -859,29 +848,29 @@ func isJSONMediaType(rawCT string) bool {
 
 func validateExploreActionRequest(req protocol.ExploreActionRequest) error {
 	if len(req.KindID) > maxExploreActionKeyBytes {
-		return actionValidationError("kindId exceeds 256 bytes", "kindId", "max length is 256 bytes")
+		return validationError("kindId exceeds 256 bytes", "kindId", "max length is 256 bytes")
 	}
 	if len(req.Title) > 512 {
-		return actionValidationError("title exceeds 512 bytes", "title", "max length is 512 bytes")
+		return validationError("title exceeds 512 bytes", "title", "max length is 512 bytes")
 	}
 	if len(req.Value) > maxExploreActionValueBytes {
-		return actionValidationError("value exceeds 16384 bytes", "value", "max length is 16384 bytes")
+		return validationError("value exceeds 16384 bytes", "value", "max length is 16384 bytes")
 	}
 	if len(req.Values) > maxExploreActionValuesLen {
-		return actionValidationError("values exceeds 128 entries", "values", "max entries is 128")
+		return validationError("values exceeds 128 entries", "values", "max entries is 128")
 	}
 	for k, v := range req.Values {
 		if len(k) > maxExploreActionKeyBytes {
-			return actionValidationError("values key exceeds 256 bytes", "values", "key max length is 256 bytes")
+			return validationError("values key exceeds 256 bytes", "values", "key max length is 256 bytes")
 		}
 		if len(v) > maxExploreActionValueBytes {
-			return actionValidationError("values entry exceeds 16384 bytes", "values", "value max length is 16384 bytes")
+			return validationError("values entry exceeds 16384 bytes", "values", "value max length is 16384 bytes")
 		}
 	}
 	return nil
 }
 
-func actionValidationError(detail, field, msg string) protocol.Problem {
+func validationError(detail, field, msg string) protocol.Problem {
 	return protocol.Problem{
 		Type:   "urn:bookroom:problem:" + protocol.ProblemCodeValidationFailed,
 		Title:  http.StatusText(http.StatusBadRequest),
